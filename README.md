@@ -40,6 +40,8 @@ The Flask backend is a credentialed proxy — credentials live server-side in [.
 | Browser request | Proxied to |
 |---|---|
 | `POST /api/openai/generate` | `https://api.openai.com/v1/chat/completions` |
+| `GET /api/prompt?domain=&industry=` | Local — renders [prompts/project_plan.md](prompts/project_plan.md) (shared by OpenAI, MCP and paste mode) |
+| `GET/POST/DELETE /api/plan/inbox` | Local — one-slot inbox where the MCP bridge drops a plan for the wizard to load |
 | `GET/POST /api/cb/v3/{path}` | `{CB_URL}/cb/api/v3/{path}` (allowlisted paths only) |
 | `GET/POST /api/cb/v1/{path}` | `{CB_URL}/cb/rest/{path}` (allowlisted paths only) |
 | `GET /api/cb/api/{path}` | `{CB_URL}/cb/api/{path}` (only `projects/category`) |
@@ -53,7 +55,10 @@ The Flask backend is a credentialed proxy — credentials live server-side in [.
 ## Prerequisites
 
 - **Python 3.8+** with `pip`
-- **OpenAI API Key** with access to `gpt-4o` (or `gpt-4o-mini` / `gpt-4-turbo`)
+- **One AI source**, any of:
+  - an **OpenAI API Key** with access to `gpt-4o` (or `gpt-4o-mini` / `gpt-4-turbo`), or
+  - an **MCP client** (Claude Code, Claude Desktop, VS Code Copilot agent mode) — see [MCP mode](#mcp-mode-no-openai-key), or
+  - **any AI chat** you can copy/paste into (Paste JSON mode)
 - **Codebeamer instance** with admin credentials (project + stream creation)
 - A modern browser (Chrome, Edge, Firefox)
 
@@ -118,6 +123,40 @@ You should see:
 ```
 http://127.0.0.1:5000
 ```
+
+---
+
+## MCP mode (no OpenAI key)
+
+OpenAI is only used for one thing: turning a domain into a JSON demo plan. In MCP mode your own assistant writes that plan, and the browser wizard does everything else as usual.
+
+```
+Claude / Copilot ──stdio──► cbmcp_server.py ──HTTP──► server.py ◄──polls── browser wizard
+  writes the plan            get_plan_prompt / submit_plan   /api/plan/inbox      "Load plan"
+```
+
+1. `pip install -r requirements.txt` (the MCP bridge needs **Python 3.10+**; the Flask app alone still runs on 3.8+).
+2. Start the app: `python server.py`, open http://127.0.0.1:5000, pick a domain, and set **AI source → AI assistant (MCP)**.
+3. Connect your client. Configs are in the repo:
+   - **Claude Code** — [.mcp.json](.mcp.json) is picked up when you run `claude` in this folder (approve the `cb-demo` server).
+   - **VS Code Copilot (agent mode)** — [.vscode/mcp.json](.vscode/mcp.json); start the server from the MCP view.
+   - **Claude Desktop** — add to `claude_desktop_config.json`:
+     ```json
+     { "mcpServers": { "cb-demo": { "command": "python", "args": ["C:/path/to/CB_STREAMS_DEMO_GENERATOR/cbmcp_server.py"] } } }
+     ```
+4. In the client, run the `build_cb_demo` prompt or ask *"Create a Codebeamer demo plan for CT Scanner systems"*. The assistant calls `get_plan_prompt`, writes the plan, and calls `submit_plan` (which returns warnings it can fix and resubmit).
+5. The wizard shows **Plan received** — click **Load plan** and continue with Step 1 as normal.
+
+| MCP tool / prompt | What it does |
+|---|---|
+| `list_domain_templates` | The 8 preset domains ([prompts/templates.json](prompts/templates.json)) |
+| `get_plan_prompt(domain, industry)` | The same generation prompt OpenAI gets |
+| `submit_plan(domain, industry, plan_json \| plan_path)` | Validates and drops the plan into the wizard's inbox. Never writes to Codebeamer. |
+| `build_cb_demo` (prompt) | Walks the assistant through the steps above |
+
+Set `CB_DEMO_URL` in the MCP server's env if the app is not on `http://127.0.0.1:5000`.
+
+**No MCP client?** Choose **AI source → Paste JSON**, click **Copy prompt**, paste it into any AI chat, and paste the JSON answer back.
 
 ---
 
@@ -200,7 +239,7 @@ All configuration lives in `.env` or shell environment.
 | `CB_URL` | Yes | — | Codebeamer base URL — host only, no `/cb` suffix (e.g., `https://host:9443`) |
 | `CB_USER` | Yes | — | Codebeamer username |
 | `CB_PASS` | Yes | — | Codebeamer password |
-| `OPENAI_API_KEY` | Yes\* | — | OpenAI key for GPT-4o. \*Optional if you paste a key in the UI per-session |
+| `OPENAI_API_KEY` | No | — | OpenAI key for GPT-4o. Not needed in MCP or Paste JSON mode, or if you paste a key in the UI per-session |
 | `CB_VERIFY_SSL` | No | `false` | Set `true` only if CB has a valid SSL cert |
 | `PORT` | No | `5000` | Server port |
 | `HOST` | No | `127.0.0.1` | Server bind address — keep on localhost |

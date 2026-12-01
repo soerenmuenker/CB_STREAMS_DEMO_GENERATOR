@@ -13,7 +13,7 @@ Usage:
   python server.py
 """
 
-import os, json, re, sys, logging
+import os, json, re, sys, logging, threading
 from datetime import datetime
 from flask import Flask, request, jsonify, send_from_directory, Response
 import requests
@@ -220,7 +220,117 @@ def config():
         "cbUser": CB_USER(),
         "hasOpenaiKey": bool(OPENAI_KEY()),
         "hasCbPass": bool(CB_PASS()),
+        "hasPendingPlan": _plan_inbox is not None,
     })
+
+
+# ── Generation prompt (single source of truth for OpenAI, MCP and paste mode) ─
+PROMPT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts")
+SYSTEM_PROMPT = "You are a world-class ALM architect. Return ONLY raw valid JSON. No markdown, no code fences, no preamble."
+
+
+def build_plan_prompt(domain, industry):
+    """Render prompts/project_plan.md. Uses str.replace (not .format) because
+    the template contains literal JSON braces."""
+    with open(os.path.join(PROMPT_DIR, "project_plan.md"), encoding="utf-8") as f:
+        text = f.read().rstrip("\n")
+    return text.replace("{domain}", domain).replace("{industry}", industry)
+
+
+@app.route("/api/prompt")
+def get_prompt():
+    domain = (request.args.get("domain") or "").strip()
+    industry = (request.args.get("industry") or "").strip()
+    if not domain:
+        return jsonify({"error": "domain is required"}), 400
+    return jsonify({"system": SYSTEM_PROMPT, "user": build_plan_prompt(domain, industry)})
+
+
+# ── Plan inbox — lets an MCP client (Claude, Copilot) hand a plan to the UI ──
+# Single in-memory slot; the browser polls it and loads the plan into the
+# wizard exactly as if OpenAI had returned it. Localhost-only like the rest.
+_plan_inbox = None
+_plan_inbox_lock = threading.Lock()
+
+PLAN_EXPECTED = {
+    "projects": 6, "pl_projects": 2, "release_projects": 3,
+    "library_streams": 3, "product_line_streams": 2, "release_streams": 3,
+}
+
+
+def _check_plan(raw):
+    """Light structural check. Returns (errors, warnings). Errors = unusable."""
+    try:
+        plan = json.loads(raw)
+    except ValueError as e:
+        return [f"Not valid JSON: {e}"], []
+    if not isinstance(plan, dict):
+        return ["Top-level JSON value must be an object"], []
+    errors, warnings = [], []
+    if not plan.get("projects"):
+        errors.append("'projects' is missing or empty")
+    for key, n in PLAN_EXPECTED.items():
+        got = plan.get(key)
+        if not isinstance(got, list):
+            warnings.append(f"'{key}' missing (expected {n} entries)")
+        elif len(got) != n:
+            warnings.append(f"'{key}' has {len(got)} entries (expected {n})")
+    keys = []
+    for tier in ("projects", "pl_projects", "release_projects"):
+        for p in plan.get(tier) or []:
+            k = str(p.get("project_key", ""))
+            keys.append(k)
+            if not re.fullmatch(r"[A-Za-z0-9_]{1,8}", k):
+                warnings.append(f"project_key '{k}' ({p.get('project_name', '?')}) must be 1-8 alphanumeric/underscore chars")
+            reqs = p.get("requirements") or []
+            if len(reqs) != 5:
+                warnings.append(f"'{p.get('project_name', k)}' has {len(reqs)} requirements (expected 5)")
+    dups = sorted({k for k in keys if keys.count(k) > 1})
+    if dups:
+        warnings.append(f"Duplicate project_key values: {', '.join(dups)}")
+    known = set(keys)
+    for tier in ("library_streams", "product_line_streams", "release_streams"):
+        for st in plan.get(tier) or []:
+            unknown = [k for k in (st.get("project_keys") or []) if k not in known]
+            if unknown:
+                warnings.append(f"Stream '{st.get('stream_key')}' references unknown project_keys: {', '.join(unknown)}")
+    return errors, warnings
+
+
+@app.route("/api/plan/inbox", methods=["GET", "POST", "DELETE"])
+def plan_inbox():
+    global _plan_inbox
+    if request.method == "GET":
+        with _plan_inbox_lock:
+            if _plan_inbox is None:
+                return ("", 204)
+            return jsonify(_plan_inbox)
+    if request.method == "DELETE":
+        with _plan_inbox_lock:
+            _plan_inbox = None
+        return jsonify({"cleared": True})
+
+    payload = request.get_json(silent=True) or {}
+    plan = payload.get("plan")
+    raw = plan if isinstance(plan, str) else json.dumps(plan) if plan is not None else ""
+    if not raw.strip():
+        return jsonify({"error": "plan is required"}), 400
+    errors, warnings = _check_plan(raw)
+    if errors:
+        return jsonify({"accepted": False, "errors": errors, "warnings": warnings}), 422
+    entry = {
+        "raw": raw,
+        "domain": (payload.get("domain") or "").strip(),
+        "industry": (payload.get("industry") or "").strip(),
+        "source": (payload.get("source") or "mcp").strip()[:40],
+        "receivedAt": datetime.now().isoformat(timespec="seconds"),
+        "warnings": warnings,
+    }
+    with _plan_inbox_lock:
+        _plan_inbox = entry
+    logger.info(f"PLAN-INBOX received from {entry['source']} domain='{entry['domain']}' "
+                f"({len(raw)} bytes, {len(warnings)} warning(s))")
+    return jsonify({"accepted": True, "warnings": warnings, "bytes": len(raw)})
 
 
 # ── Log session management ──────────────────────────────────────────────────
@@ -603,7 +713,8 @@ if __name__ == "__main__":
     if not CB_URL():
         print("  WARNING: CB_URL not set. Set it before using the app.")
     if not OPENAI_KEY():
-        print("  WARNING: OPENAI_API_KEY not set. AI generation won't work.")
+        print("  NOTE: OPENAI_API_KEY not set. Use 'AI assistant (MCP)' or 'Paste JSON'")
+        print("        as the AI source in the wizard (see README: MCP mode).")
     if debug_mode:
         print("  WARNING: FLASK_DEBUG=true — auto-reload is on. Disable for customer demos.")
 

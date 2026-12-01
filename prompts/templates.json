@@ -1,0 +1,58 @@
+[
+  {
+    "id": "mri",
+    "emoji": "🔬",
+    "label": "MRI Systems",
+    "domain": "Magnetic Resonance Imaging (MRI) Systems",
+    "industry": "Medical Device / Radiology"
+  },
+  {
+    "id": "us",
+    "emoji": "🏥",
+    "label": "Ultrasound",
+    "domain": "Diagnostic Ultrasound Imaging Systems",
+    "industry": "Medical Device / Radiology"
+  },
+  {
+    "id": "ct",
+    "emoji": "🫁",
+    "label": "CT Scanner",
+    "domain": "Computed Tomography (CT) Scanner Systems",
+    "industry": "Medical Device / Radiology"
+  },
+  {
+    "id": "igt",
+    "emoji": "🩺",
+    "label": "Image-Guided Therapy",
+    "domain": "Image-Guided Therapy & Intervention Systems",
+    "industry": "Medical Device / Interventional"
+  },
+  {
+    "id": "pm",
+    "emoji": "📊",
+    "label": "Patient Monitoring",
+    "domain": "Multi-Parameter Patient Monitoring Systems",
+    "industry": "Medical Device / Critical Care"
+  },
+  {
+    "id": "rt",
+    "emoji": "☢️",
+    "label": "Radiotherapy",
+    "domain": "External Beam Radiation Therapy Delivery Systems",
+    "industry": "Medical Device / Oncology"
+  },
+  {
+    "id": "pace",
+    "emoji": "❤️",
+    "label": "Pacemakers",
+    "domain": "Implantable Cardiac Rhythm Management Devices",
+    "industry": "Medical Device / Cardiology"
+  },
+  {
+    "id": "adas",
+    "emoji": "🚗",
+    "label": "ADAS Systems",
+    "domain": "Advanced Driver Assistance Systems (ADAS/AD)",
+    "industry": "Automotive / Safety-Critical"
+  }
+]

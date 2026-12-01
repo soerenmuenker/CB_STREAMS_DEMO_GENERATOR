@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cb-demo": {
+      "command": "python",
+      "args": ["cbmcp_server.py"]
+    }
+  }
+}

@@ -11,7 +11,8 @@ node_modules/
 package-lock.json
 
 # IDE
-.vscode/
+.vscode/*
+!.vscode/mcp.json
 .idea/
 *.swp
 *.swo

@@ -1,0 +1,4 @@
+flask
+requests
+# MCP bridge only (cbmcp_server.py) — needs Python 3.10+
+mcp

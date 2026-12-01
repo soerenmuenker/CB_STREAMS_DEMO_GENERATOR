@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "cb-demo": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["${workspaceFolder}/cbmcp_server.py"]
+    }
+  }
+}
