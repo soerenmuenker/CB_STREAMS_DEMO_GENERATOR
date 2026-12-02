@@ -55,6 +55,7 @@ Every quantitative value (number + unit, limit, tolerance, percentage, rate, cou
 - Define each parameter once in the "parameters" list of the project that owns it: { "id", "name", "value", "unit", "tolerance" }.
 - Parameter id: UPPER_SNAKE_CASE, globally unique, prefixed with the owning project_key, e.g. "GANTRY_ROT_TIME". value is a string ("0.25", "<= 5", "99.99"); tolerance may be "" .
 - Reference it in titles and expected_result as ${ID}, e.g. "The gantry shall complete one rotation within ${GANTRY_ROT_TIME} per IEC 60601-2-44".
+- The tool replaces ${ID} in the Codebeamer title with the parameter NAME ("within the gantry rotation time") and puts the value into the item content. So write "name" as a short noun phrase that reads naturally in the sentence (e.g. "gantry rotation time", not "Value of rotation").
 - Standard numbers (IEC 60601-2-44, ISO 26262-6) are NOT parameters — keep them literal.
 - REUSE parameters across levels and projects: a software or hardware requirement that refines a system value uses the same ${ID} or its own derived parameter; a system requirement may use a parameter owned by a pl/release project.
 - 3 to 5 parameters per project.

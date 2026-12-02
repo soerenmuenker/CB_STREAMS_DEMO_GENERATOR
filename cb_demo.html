@@ -388,12 +388,31 @@
       // ── 4. Parameters: extract literal values, resolve references ──
       let extracted = 0, stubs = 0;
       const autoCount = {};
+      // Quantity name for an auto parameter, so the CB title reads
+      // "...shall sustain the tube voltage limit..." rather than a code.
+      const QUANTITY = [
+        [/^(ms|µs|us|ns|s|min|h)$/, "time"], [/^(mm|cm|m|µm|um|nm)$/, "dimension"], [/\/s$/, "rate"],
+        [/^(kg|g)$/, "mass"], [/^(N|kN)$/, "force"], [/^Nm$/, "torque"], [/W$/, "power"], [/^(V|mV|kV|kVp)$/, "voltage"],
+        [/A$/, "current"], [/Hz$/, "frequency"], [/^(T|mT)$/, "field strength"], [/^dB$/, "level"],
+        [/^(°C|degC|K)$/, "temperature"], [/^(°|deg)$/, "angle"], [/^%$/, "ratio"], [/^bpm$/, "heart rate"],
+        [/^mmHg$/, "pressure"], [/Gy$/, "dose"], [/^rpm$/, "speed"], [/^fps$/, "frame rate"], [/^(MB|GB)$/, "memory size"],
+        [/^ppm$/, "deviation"], [/eV$/, "energy"], [/^mAs$/, "tube current-time product"], [/^lp\//, "spatial resolution"], [/^(ml|L)$/, "volume"],
+      ];
+      const quantityOf = (unit) => (QUANTITY.find(([re]) => re.test(unit)) || [, "value"])[1];
+      const autoNames = {};
+      const autoByValue = {}; // "<KEY>|<value>|<unit>" → param id (one parameter per value)
       const extractInto = (p, text, ctx) => String(text || "").replace(HARD_VALUE_RE, (m, pre, num, unit) => {
+        const vk = `${p.project_key}|${num.replace(",", ".")}|${unit}`;
+        if (autoByValue[vk]) return `${pre}\${${autoByValue[vk]}}`;
         const n = autoCount[p.project_key] = (autoCount[p.project_key] || 0) + 1;
         let id = `${p.project_key}_P${n}`.toUpperCase();
         while (paramIndex[id]) id += "X";
-        const prm = { id, name: `Value in ${ctx}`, value: num.replace(",", "."), unit, tolerance: "", owner: p.project_key, auto: true };
-        paramIndex[id] = prm; p.parameters.push(prm); extracted++;
+        const base = `${p.project_name} ${quantityOf(unit)}`;
+        const k = `${p.project_key}|${base}`;
+        autoNames[k] = (autoNames[k] || 0) + 1;
+        const name = autoNames[k] > 1 ? `${base} ${autoNames[k]}` : base;
+        const prm = { id, name, value: num.replace(",", "."), unit, tolerance: "", owner: p.project_key, auto: true, source: ctx };
+        paramIndex[id] = prm; p.parameters.push(prm); extracted++; autoByValue[vk] = id;
         return `${pre}\${${id}}`;
       });
       for (const p of projects) {
@@ -426,21 +445,48 @@
       return parsed;
     }
 
-    // Renders a title with ${ID} placeholders as chips showing the parameter value.
+    // ─── Parameter rendering ─────────────────────────────────────────
+    // Plan text references parameters as ${ID}. Codebeamer never receives the
+    // placeholder: item TITLES get the parameter's name (no value, no ${}),
+    // item CONTENT (description) gets the statement with resolved values plus
+    // a parameter table. Values are maintained in the Parameters tracker.
+    const paramValueText = (prm) => `${prm.value}${prm.unit ? " " + prm.unit : ""}${prm.tolerance ? ` (${prm.tolerance})` : ""}`;
+    const paramPhrase = (prm) => {
+      const n = String(prm?.name || prm?.id || "").trim();
+      // Keep acronyms ("MCU availability") and proper names ("Gantry Drive voltage") as-is
+      return /^[A-Z][A-Z0-9]/.test(n) || /\s[A-Z]/.test(n) ? n : n.charAt(0).toLowerCase() + n.slice(1);
+    };
+    // Title for CB: ${ID} → "the <parameter name>" (article only where none precedes it)
+    function plainTitle(text, index) {
+      return String(text || "").replace(/(\b\w+\s+)?\$\{([A-Za-z0-9_]+)\}/g, (m, prev, id) => {
+        const prm = (index || {})[id.toUpperCase()];
+        const phrase = prm ? paramPhrase(prm) : id.toLowerCase().replace(/_/g, " ");
+        const hasArticle = prev && /^(the|a|an|its|their|this|each|every)\s+$/i.test(prev);
+        return `${prev || ""}${hasArticle ? "" : "the "}${phrase}`;
+      }).replace(/\s{2,}/g, " ").trim();
+    }
+    // Statement with values for the item content: ${ID} → "<= 3 ms"
+    function resolvedText(text, index) {
+      return String(text || "").replace(/\$\{([A-Za-z0-9_]+)\}/g, (m, id) => {
+        const prm = (index || {})[id.toUpperCase()];
+        return prm ? paramValueText(prm) : `[${id}: TBD]`;
+      });
+    }
+
+    // Preview of a plan title: exactly the title Codebeamer gets (parameter
+    // names, no values), followed by value chips from the Parameters tracker.
     function ParamText({ text, index }) {
-      const parts = String(text || "").split(/(\$\{[A-Za-z0-9_]+\})/g);
+      const ids = [...new Set([...String(text || "").matchAll(/\$\{([A-Za-z0-9_]+)\}/g)].map(m => m[1].toUpperCase()))];
       return (
         <React.Fragment>
-          {parts.map((part, i) => {
-            const m = part.match(/^\$\{([A-Za-z0-9_]+)\}$/);
-            if (!m) return <React.Fragment key={i}>{part}</React.Fragment>;
-            const prm = (index || {})[m[1].toUpperCase()];
-            const val = prm ? `${prm.value}${prm.unit ? " " + prm.unit : ""}` : "?";
+          {plainTitle(text, index)}
+          {ids.map(id => {
+            const prm = (index || {})[id];
             return (
-              <span key={i} title={prm ? `${prm.id}: ${prm.name || ""}${prm.tolerance ? ` (${prm.tolerance})` : ""}` : `${m[1]} (undefined)`}
-                style={{ fontFamily:"monospace", fontSize:"0.92em", padding:"0 4px", borderRadius:3,
-                  background:"rgba(64,170,29,0.12)", color:"var(--text-primary)", whiteSpace:"nowrap" }}>
-                {m[1]}={val}
+              <span key={id} title={prm ? `${prm.name || ""} — stored in the Parameters tracker and the item content` : "undefined parameter"}
+                style={{ fontFamily:"monospace", fontSize:"0.85em", padding:"0 4px", marginLeft:4, borderRadius:3,
+                  background:"rgba(64,170,29,0.12)", color:"var(--text-secondary)", whiteSpace:"nowrap" }}>
+                {id} {prm ? paramValueText(prm) : "TBD"}
               </span>
             );
           })}
@@ -1734,6 +1780,68 @@
         return typeId;
       };
 
+      // CB bean-validation errors repeat "jakarta.validation.constraints.NotNull.message"
+      // once per missing field — collapse that into something readable.
+      const shortCbError = (msg) => {
+        const s = String(msg || "");
+        const n = (s.match(/NotNull\.message/g) || []).length;
+        if (n) return `${s.slice(0, s.indexOf("{")).trim() || "400"} — CB rejected the request: ${n} required field(s) missing`;
+        return s.length > 200 ? s.slice(0, 200) + "…" : s;
+      };
+
+      const findTrackerByName = async (pid, name) => {
+        const res = await cbGet(`projects/${pid}/trackers`);
+        const list = Array.isArray(res) ? res : (res?.trackers || res?.items || []);
+        return list.find(t => (t.name || "").toLowerCase() === name.toLowerCase())?.id || null;
+      };
+
+      // Create a tracker that copies the configuration (General + Fields tabs)
+      // of `srcTracker` (the project's System Requirement Specification) — the
+      // CB-documented way: GET /v3/tracker/{id}/configuration, drop the
+      // trackerId, change name/key, POST /v3/tracker/configuration.
+      // Falls back to POST /v3/projects/{id}/trackers with a type reference.
+      const createTrackerLike = async (srcTracker, pid, spec) => {
+        const errors = [];
+        if (srcTracker?.id) {
+          try {
+            const cfg = JSON.parse(JSON.stringify(await cbGet(`tracker/${srcTracker.id}/configuration`)));
+            const basic = cfg.basicInformation || cfg.basic || cfg.general || cfg;
+            for (const o of [cfg, basic]) { delete o.trackerId; delete o.id; delete o.version; }
+            const setFirst = (keys, value, fallbackKey) => {
+              const k = keys.find(x => x in basic);
+              basic[k || fallbackKey] = value;
+            };
+            setFirst(["name", "trackerName"], spec.name, "name");
+            setFirst(["key", "keyName", "shortName", "trackerKey"], spec.key, "key");
+            setFirst(["description"], `${spec.name} (created by CB Demo Generator)`, "description");
+            if ("projectId" in basic) basic.projectId = pid;
+            if (basic.project && typeof basic.project === "object") basic.project = { ...basic.project, id: pid };
+            const res = await cbPost("tracker/configuration", cfg);
+            const id = res?.basicInformation?.trackerId ?? res?.trackerId ?? res?.id
+              ?? await findTrackerByName(pid, spec.name);
+            if (id) return id;
+            errors.push("configuration copy: no tracker id returned");
+          } catch(e) {
+            errors.push(`configuration copy: ${shortCbError(e.message)}`);
+            console.warn(`Tracker configuration copy failed for "${spec.name}":`, e.message);
+          }
+        }
+        try {
+          const typeId = await resolveReqTypeId(srcTracker);
+          if (!typeId) throw new Error("requirement tracker type id not found");
+          const t = await cbPost(`projects/${pid}/trackers`, {
+            name: spec.name, keyName: spec.key, description: `${spec.name} (created by CB Demo Generator)`,
+            type: { id: typeId },
+          });
+          const id = t?.id ?? await findTrackerByName(pid, spec.name);
+          if (id) return id;
+          errors.push("POST trackers: no tracker id returned");
+        } catch(e) {
+          errors.push(`POST trackers: ${shortCbError(e.message)}`);
+        }
+        throw new Error(errors.join(" | "));
+      };
+
       // ── Links between items ──────────────────────────────────────────
       // kind      CB mechanism (first that exists)
       // derived   reference field "Derived from/Upstream/…" → association "derived"
@@ -1862,18 +1970,12 @@
           if (levelIds[lvl]) continue;
           const spec = LEVEL_TRACKERS[lvl];
           try {
-            const typeId = await resolveReqTypeId(srsTracker);
-            if (!typeId) throw new Error("requirement tracker type id not found");
-            const t = await cbPost(`projects/${pid}/trackers`, {
-              name: spec.name, keyName: spec.key, description: `${spec.name} (created by CB Demo Generator)`,
-              type: { id: typeId },
-            });
-            if (!t?.id) throw new Error("no tracker id returned");
-            levelIds[lvl] = t.id; levelNames[lvl] = spec.name;
-            console.log(`Created tracker "${spec.name}" (#${t.id}) in project ${pid}`);
+            const newId = await createTrackerLike(srsTracker, pid, spec);
+            levelIds[lvl] = newId; levelNames[lvl] = spec.name;
+            console.log(`Created tracker "${spec.name}" (#${newId}) in project ${pid}`);
           } catch(e) {
             console.warn(`Could not create "${spec.name}" in project ${pid}:`, e.message);
-            trackerErrors.push(`${spec.name}: ${e.message}`);
+            trackerErrors.push(`${spec.name}: ${shortCbError(e.message)}`);
           }
         }
 
@@ -2240,12 +2342,20 @@
 
       // Parameter values rendered into descriptions so reviewers see the
       // current value without opening the Parameters tracker.
-      const paramLine = (prm) => `${prm.id} = ${prm.value}${prm.unit ? " " + prm.unit : ""}${prm.tolerance ? ` (${prm.tolerance})` : ""}`;
-      const withParams = (desc, paramIds) => {
+      // Item content: context + the full statement with resolved values +
+      // a parameter table (values live in the Parameters tracker).
+      const withParams = (desc, paramIds, statement) => {
         const idx = struct?.parameter_index || {};
-        const lines = (paramIds || []).map(id => idx[id]).filter(Boolean).map(prm => `* ${paramLine(prm)}`);
-        return lines.length ? `${desc || ""}\n\n'''Parameters'''\n${lines.join("\n")}` : (desc || "");
+        const prms = (paramIds || []).map(id => idx[id]).filter(Boolean);
+        const parts = [desc || ""];
+        if (statement && prms.length) parts.push(`'''Requirement with values:''' ${resolvedText(statement, idx)}`);
+        if (prms.length) {
+          parts.push("'''Parameters'''\n|| Parameter || Name || Value || Unit || Tolerance\n"
+            + prms.map(p => `| ${p.id} | ${p.name || "-"} | ${p.value || "-"} | ${p.unit || "-"} | ${p.tolerance || "-"}`).join("\n"));
+        }
+        return parts.filter(Boolean).join("\n\n");
       };
+      const cbTitle = (text) => plainTitle(text, struct?.parameter_index);
 
       const createTrackerItems = async (idx) => {
         setReqStatus(prev => ({ ...prev, [idx]: "creating" }));
@@ -2298,7 +2408,7 @@
           for (const prm of (p.parameters || [])) {
             const key = `param:${prm.id}`;
             const desc = `|| Value || Unit || Tolerance\n| ${prm.value || "-"} | ${prm.unit || "-"} | ${prm.tolerance || "-"}\n\n`
-              + `${prm.name || ""}. Referenced in requirement titles as \${${prm.id}}.`
+              + `${prm.name || ""}. Single source for this value — requirements and test cases that use it link here (related).`
               + (prm.auto ? " (Extracted automatically from a literal value.)" : "")
               + (prm.stub ? " (Value not yet defined.)" : "");
             const id = await createItem(key, pT.id, `${pT.prefix}${prm.id} — ${prm.name || prm.id}`, desc);
@@ -2310,7 +2420,7 @@
           // 2. Top-level requirements: Customer (PL/REL) or System (library)
           const top = isLib ? { id: trackers.reqTrackerId, prefix: "" } : levelTracker("customer");
           for (const req of reqs) {
-            const id = await createItem(req.id, top.id, top.prefix + req.title, withParams(req.description, req.params));
+            const id = await createItem(req.id, top.id, top.prefix + cbTitle(req.title), withParams(req.description, req.params, req.title));
             const l = isLib
               ? [...(req.derived_from || []).map(to => ({ kind: "derived", to })), ...(req.depends_on || []).map(to => ({ kind: "depends", to }))]
               : (req.refines || []).map(to => ({ kind: "derived", to }));
@@ -2325,7 +2435,7 @@
             for (const [list, lvl, label, cnt] of [[p.software_requirements, "software", "Software", "sw"], [p.hardware_requirements, "hardware", "Hardware", "hw"]]) {
               const t = levelTracker(lvl);
               for (const x of (list || [])) {
-                const id = await createItem(x.id, t.id, t.prefix + x.title, withParams(x.description, x.params));
+                const id = await createItem(x.id, t.id, t.prefix + cbTitle(x.title), withParams(x.description, x.params, x.title));
                 const l = [
                   ...(x.derived_from || []).map(to => ({ kind: "derived", to })),
                   ...(x.uses_hardware || []).map(to => ({ kind: "uses", to })),
@@ -2352,8 +2462,8 @@
             if (!tc.verifies.length) continue;
             const key = `tc:${idx}:${n}`;
             const d = tc.data;
-            const tcId = await createItem(key, trackers.tcTrackerId, d.title,
-              withParams(`${d.description || ""}\nSteps: ${d.steps || ""}\nExpected: ${d.expected_result || ""}`, d.params));
+            const tcId = await createItem(key, trackers.tcTrackerId, cbTitle(d.title),
+              withParams(`${d.description || ""}\nSteps: ${d.steps || ""}\nExpected: ${resolvedText(d.expected_result, struct?.parameter_index)}`, d.params));
             tcDetails.push({ id: tcId, title: d.title, level: tc.level, verifies: tc.verifies });
             counts.tcs++;
             counts.verifies += await setVerifies(trackers, tcId, tc.verifies);
@@ -3803,7 +3913,7 @@
                     return `${label} ${lu ? `<a href="${esc(lu)}">${esc(l.to)}</a>` : esc(l.to)}`;
                   }).join(" · ");
                   const der = linkText ? `<span class="art-meta">${linkText}</span>` : "";
-                  return `<div class="art-row">${lvl}<span>${esc(r.title)}</span>${der}<span class="art-id">${u ? `<a href="${esc(u)}">id ${esc(r.id)}</a>` : `id ${esc(r.id)}`}</span></div>`;
+                  return `<div class="art-row">${lvl}<span>${esc(plainTitle(r.title, struct.parameter_index))}</span>${der}<span class="art-id">${u ? `<a href="${esc(u)}">id ${esc(r.id)}</a>` : `id ${esc(r.id)}`}</span></div>`;
                 }).join("");
                 const paramsHtml = (arts?.params || []).map(prm => {
                   const u = cbIssueUrl(prm.id);

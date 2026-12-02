@@ -184,6 +184,8 @@ CB_V3_ALLOWED = [
     re.compile(r"^trackers/\d+/schema$"),
     re.compile(r"^trackers/\d+$"),
     re.compile(r"^trackers/types$"),
+    re.compile(r"^tracker/\d+/configuration$"),
+    re.compile(r"^tracker/configuration$"),
     re.compile(r"^associations$"),
     re.compile(r"^associations/types$"),
     re.compile(r"^items/\d+$"),
