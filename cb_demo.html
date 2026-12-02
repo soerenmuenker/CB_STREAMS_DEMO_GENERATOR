@@ -196,6 +196,258 @@
       throw new Error('JSON repair failed');
     }
 
+    // ─── Traceability normalizer ──────────────────────────────────────
+    // Requirement network per project tier:
+    //   product_line / release → Customer reqs ("<KEY>-CR<n>"); release CRs
+    //                            refine a platform CR.
+    //   library                → System reqs ("<KEY>-SYS<n>") derived_from
+    //                            customer reqs and depends_on system reqs of
+    //                            other components; Software / Hardware reqs
+    //                            derived_from 1+ system reqs (shared), SW
+    //                            uses_hardware HW; SW/HW test cases.
+    // Quantitative values live in per-project `parameters` and are referenced
+    // as ${ID} in titles / expected results. Literal numbers+units the AI left
+    // in titles are extracted into auto parameters.
+    // Mutates `parsed` in place. Runs after project_key normalization.
+    const shortTitle = (t, n = 70) => {
+      const s = String(t || "").replace(/^The\s+.+?\s+shall\s+/i, "");
+      return s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s;
+    };
+    const PARAM_REF_RE = /\$\{([A-Za-z0-9_]+)\}/g;
+    const paramRefs = (text) => [...String(text || "").matchAll(PARAM_REF_RE)].map(m => m[1].toUpperCase());
+    // Number + unit (whitelist) not part of a standard designation like "IEC 60601-2-44".
+    const HARD_VALUE_RE = /(^|[\s(=<>≤≥~±\/:,\-])(\d+(?:[.,]\d+)?)\s?(ms|µs|us|ns|min|h|s|mm\/s|cm\/s|m\/s|µm|um|nm|mm|cm|m|kg|g|Nm|kN|N|kW|mW|W|kV|mV|V|mA|µA|A|kHz|MHz|GHz|Hz|mT|T|dB|°C|degC|°|deg|K|%|bpm|mmHg|mGy|cGy|Gy|rpm|fps|Mbit\/s|Gbit\/s|MB|GB|ppm|keV|MeV|kVp|mAs|lp\/cm|lp\/mm|ml|L)(?![A-Za-z0-9])/g;
+    const toList = (v) => (Array.isArray(v) ? v : (v ? [v] : [])).map(x => String(x).trim()).filter(Boolean);
+
+    function normalizeTraceability(parsed) {
+      const projects = parsed.projects || [];
+      const custProjects = projects.filter(p => p.category === "product_line" || p.category === "release");
+      const plProjects = projects.filter(p => p.category === "product_line");
+      const libProjects = projects.filter(p => p.category === "library");
+      const allIds = new Set();
+      const uniqueId = (wanted, fallback) => {
+        let id = String(wanted || "").trim() || fallback;
+        if (allIds.has(id)) id = fallback;
+        let n = 2;
+        const base = id;
+        while (allIds.has(id)) id = `${base}${String.fromCharCode(96 + n++)}`;
+        allIds.add(id);
+        return id;
+      };
+
+      // ── 0. Parameters: global index id → def (first definition wins) ──
+      const paramIndex = {};
+      for (const p of projects) {
+        p.parameters = (Array.isArray(p.parameters) ? p.parameters : []).filter(x => x && (x.id || x.name));
+        for (const prm of p.parameters) {
+          prm.id = String(prm.id || `${p.project_key}_${prm.name}`).toUpperCase().replace(/[^A-Z0-9_]/g, "_");
+          prm.value = String(prm.value ?? "TBD"); prm.unit = String(prm.unit ?? ""); prm.tolerance = String(prm.tolerance ?? "");
+          prm.owner = p.project_key;
+          if (paramIndex[prm.id]) console.warn(`Parameter ${prm.id} defined twice — keeping the first definition`);
+          else paramIndex[prm.id] = prm;
+        }
+        p.parameters = p.parameters.filter(prm => paramIndex[prm.id] === prm);
+      }
+
+      // ── 1. Customer requirements ──
+      const custIds = new Set();
+      for (const p of custProjects) {
+        (p.requirements || []).forEach((r, i) => {
+          r.level = "Customer";
+          r.id = uniqueId(r.id || r.req_id, `${p.project_key}-CR${i + 1}`);
+          r.req_id = r.id;
+          custIds.add(r.id);
+        });
+      }
+      const plCustIds = plProjects.flatMap(p => (p.requirements || []).map(r => r.id));
+
+      // ── 2. Release CR refines a platform CR ──
+      for (const p of projects.filter(x => x.category === "release")) {
+        const relStream = (parsed.release_streams || []).find(s => s.stream_key === p.stream_key);
+        const parentKey = relStream?.parent_stream_key;
+        const trParent = (parsed.transform_streams || []).find(t => t.stream_key === parentKey)?.parent_stream_key;
+        const pl = plProjects.find(x => x.stream_key === parentKey || x.stream_key === trParent) || plProjects[0];
+        const plIds = (pl?.requirements || []).map(r => r.id);
+        (p.requirements || []).forEach((r, i) => {
+          let refs = toList(r.refines).filter(x => plCustIds.includes(x));
+          if (!refs.length && plIds.length) refs = [plIds[i % plIds.length]];
+          r.refines = [...new Set(refs)];
+        });
+      }
+
+      // ── 3. Library: system / SW / HW requirements ──
+      const fallbackCust = plCustIds.length ? plCustIds : [...custIds];
+      const sysByProject = {};
+      let rr = 0;
+      const covered = new Set();
+      for (const p of libProjects) {
+        const reqs = p.requirements || (p.requirements = []);
+        // Legacy shape: nested software/hardware children per system req
+        const legacySw = [], legacyHw = [];
+        reqs.forEach((r, i) => {
+          r.level = "System";
+          r.id = uniqueId(r.id || r.req_id, `${p.project_key}-SYS${i + 1}`);
+          if (r.software?.title) legacySw.push({ ...r.software, derived_from: [r.id] });
+          if (r.hardware?.title) legacyHw.push({ ...r.hardware, derived_from: [r.id] });
+          delete r.software; delete r.hardware;
+        });
+        if (!Array.isArray(p.software_requirements) || !p.software_requirements.length) p.software_requirements = legacySw;
+        if (!Array.isArray(p.hardware_requirements) || !p.hardware_requirements.length) p.hardware_requirements = legacyHw;
+        sysByProject[p.project_key] = reqs.map(r => r.id);
+
+        // system → customer
+        reqs.forEach((r, i) => {
+          let refs = toList(r.derived_from).filter(x => custIds.has(x));
+          if (!refs.length && fallbackCust.length) {
+            refs = [fallbackCust[rr++ % fallbackCust.length]];
+            console.warn(`"${p.project_name}" ${r.id}: derived_from missing/unknown — linked to ${refs[0]}`);
+          }
+          r.derived_from = [...new Set(refs)];
+          r.derived_from.forEach(x => covered.add(x));
+        });
+      }
+
+      // Coverage: uncovered customer reqs go to the system req with the fewest links
+      const uncovered = [...custIds].filter(id => !covered.has(id));
+      const sysReqsAll = libProjects.flatMap(p => p.requirements || []);
+      if (uncovered.length && sysReqsAll.length) {
+        for (const id of uncovered) {
+          const target = sysReqsAll.reduce((a, b) => (b.derived_from.length < a.derived_from.length ? b : a));
+          target.derived_from.push(id);
+        }
+        console.warn(`Linked ${uncovered.length} uncovered customer requirement(s): ${uncovered.join(", ")}`);
+      }
+
+      libProjects.forEach((p, pi) => {
+        const reqs = p.requirements;
+        const sysIds = sysByProject[p.project_key];
+        const ownSys = new Set(sysIds);
+
+        // system → system of another component (depends_on)
+        const foreignSys = new Set(Object.entries(sysByProject).filter(([k]) => k !== p.project_key).flatMap(([, v]) => v));
+        reqs.forEach(r => { r.depends_on = [...new Set(toList(r.depends_on).filter(x => foreignSys.has(x)))]; });
+        if (libProjects.length > 1 && reqs.length && !reqs.some(r => r.depends_on.length)) {
+          const other = libProjects[(pi + 1) % libProjects.length];
+          const target = sysByProject[other.project_key]?.[pi % 5];
+          if (target) reqs[0].depends_on = [target];
+        }
+
+        // SW / HW requirements
+        for (const [listKey, lvl, tag] of [["software_requirements", "Software", "SW"], ["hardware_requirements", "Hardware", "HW"]]) {
+          const list = (p[listKey] || []).filter(x => x?.title);
+          if (!list.length) {
+            // Synthesize one per system requirement
+            reqs.forEach(r => list.push({
+              title: `The ${p.project_name} ${lvl.toLowerCase()} shall ${lvl === "Software" ? "implement" : "support"}: ${shortTitle(r.title)}`,
+              description: `Synthesized ${lvl.toLowerCase()} requirement.`, derived_from: [r.id],
+            }));
+          }
+          list.forEach((x, i) => {
+            x.level = lvl;
+            x.id = uniqueId(x.id, `${p.project_key}-${tag}${i + 1}`);
+            let refs = toList(x.derived_from).filter(id => ownSys.has(id));
+            if (!refs.length && sysIds.length) refs = [sysIds[i % sysIds.length]];
+            x.derived_from = [...new Set(refs)];
+          });
+          // Net: at least one requirement shared by two system requirements
+          if (list.length && sysIds.length > 1 && !list.some(x => x.derived_from.length > 1)) {
+            const extra = sysIds.find(id => !list[0].derived_from.includes(id));
+            if (extra) list[0].derived_from.push(extra);
+          }
+          p[listKey] = list;
+        }
+        // Every system req realized by at least one SW or HW req
+        const realized = new Set([...p.software_requirements, ...p.hardware_requirements].flatMap(x => x.derived_from));
+        sysIds.filter(id => !realized.has(id)).forEach((id, i) => {
+          const list = i % 2 ? p.hardware_requirements : p.software_requirements;
+          const target = list.reduce((a, b) => (b.derived_from.length < a.derived_from.length ? b : a), list[0]);
+          if (target) target.derived_from.push(id);
+        });
+
+        // SW uses HW (same project)
+        const hwIds = new Set(p.hardware_requirements.map(x => x.id));
+        const hwList = p.hardware_requirements.map(x => x.id);
+        p.software_requirements.forEach(sw => { sw.uses_hardware = [...new Set(toList(sw.uses_hardware).filter(id => hwIds.has(id)))]; });
+        if (hwList.length && p.software_requirements.filter(sw => sw.uses_hardware.length).length < 2) {
+          p.software_requirements.slice(0, 2).forEach((sw, i) => {
+            if (!sw.uses_hardware.length) sw.uses_hardware = [hwList[i % hwList.length]];
+          });
+        }
+
+        // SW / HW test cases
+        if (!p.sw_test_case?.title) {
+          p.sw_test_case = { title: `Verify ${p.project_name} software requirements`, description: "Software verification of all SW requirements.",
+            steps: "1. Load SW build on target\n2. Execute SW test suite\n3. Check results", expected_result: "All software requirements pass." };
+        }
+        if (!p.hw_test_case?.title) {
+          p.hw_test_case = { title: `Verify ${p.project_name} hardware requirements`, description: "Hardware verification of all HW requirements.",
+            steps: "1. Mount HW on bench\n2. Apply stimulus\n3. Measure", expected_result: "All hardware requirements pass." };
+        }
+      });
+
+      // ── 4. Parameters: extract literal values, resolve references ──
+      let extracted = 0, stubs = 0;
+      const autoCount = {};
+      const extractInto = (p, text, ctx) => String(text || "").replace(HARD_VALUE_RE, (m, pre, num, unit) => {
+        const n = autoCount[p.project_key] = (autoCount[p.project_key] || 0) + 1;
+        let id = `${p.project_key}_P${n}`.toUpperCase();
+        while (paramIndex[id]) id += "X";
+        const prm = { id, name: `Value in ${ctx}`, value: num.replace(",", "."), unit, tolerance: "", owner: p.project_key, auto: true };
+        paramIndex[id] = prm; p.parameters.push(prm); extracted++;
+        return `${pre}\${${id}}`;
+      });
+      for (const p of projects) {
+        const items = [
+          ...(p.requirements || []),
+          ...(p.software_requirements || []),
+          ...(p.hardware_requirements || []),
+        ];
+        for (const it of items) {
+          it.title = extractInto(p, it.title, it.id);
+          it.priority = it.priority || "High";
+        }
+        const tcs = [...(p.requirements || []).flatMap(r => r.test_cases || []), p.sw_test_case, p.hw_test_case].filter(Boolean);
+        tcs.forEach(tc => { tc.expected_result = extractInto(p, tc.expected_result, `test ${shortTitle(tc.title, 30)}`); });
+        // Unknown ${REFS} → stub parameter owned by this project
+        for (const it of [...items, ...tcs]) {
+          const refs = [...new Set([...paramRefs(it.title), ...paramRefs(it.expected_result)])];
+          for (const id of refs) {
+            if (!paramIndex[id]) {
+              const prm = { id, name: id.replace(/_/g, " ").toLowerCase(), value: "TBD", unit: "", tolerance: "", owner: p.project_key, stub: true };
+              paramIndex[id] = prm; p.parameters.push(prm); stubs++;
+            }
+          }
+          it.params = refs;
+        }
+      }
+      if (extracted) console.warn(`Extracted ${extracted} literal value(s) from titles into parameters.`);
+      if (stubs) console.warn(`Created ${stubs} stub parameter(s) for undefined \${...} references (value TBD).`);
+      parsed.parameter_index = paramIndex;
+      return parsed;
+    }
+
+    // Renders a title with ${ID} placeholders as chips showing the parameter value.
+    function ParamText({ text, index }) {
+      const parts = String(text || "").split(/(\$\{[A-Za-z0-9_]+\})/g);
+      return (
+        <React.Fragment>
+          {parts.map((part, i) => {
+            const m = part.match(/^\$\{([A-Za-z0-9_]+)\}$/);
+            if (!m) return <React.Fragment key={i}>{part}</React.Fragment>;
+            const prm = (index || {})[m[1].toUpperCase()];
+            const val = prm ? `${prm.value}${prm.unit ? " " + prm.unit : ""}` : "?";
+            return (
+              <span key={i} title={prm ? `${prm.id}: ${prm.name || ""}${prm.tolerance ? ` (${prm.tolerance})` : ""}` : `${m[1]} (undefined)`}
+                style={{ fontFamily:"monospace", fontSize:"0.92em", padding:"0 4px", borderRadius:3,
+                  background:"rgba(64,170,29,0.12)", color:"var(--text-primary)", whiteSpace:"nowrap" }}>
+                {m[1]}={val}
+              </span>
+            );
+          })}
+        </React.Fragment>
+      );
+    }
+
     // ─── Step Progress Bar ────────────────────────────────────────────
     const STEP_LABELS = ["Product","Projects","Requirements","Streams","Summary"];
     function StepBar({ current }) {
@@ -288,6 +540,8 @@
         "Builds a complete demo in under 15 minutes",
         "Generates realistic, domain-correct requirements and test cases",
         "Wires Verifies traceability across the hierarchy",
+        "Builds a requirement network: customer → system → software / hardware, with cross-component dependencies",
+        "Keeps every quantitative value in a reusable Parameters tracker",
         "Auto-resumes if you re-enter the same domain mid-run",
         "Cleans up generated projects in one click",
         "Works against any Codebeamer 3.2+ sandbox",
@@ -1084,6 +1338,9 @@
                   ...seed,
                   title: `${seed.title} (variant ${idx})`,
                   description: seed.description,
+                  req_id: undefined,  // re-assigned by the traceability normalizer
+                  software: seed.software ? { ...seed.software, title: `${seed.software.title} (variant ${idx})` } : undefined,
+                  hardware: seed.hardware ? { ...seed.hardware, title: `${seed.hardware.title} (variant ${idx})` } : undefined,
                   test_cases: [{
                     ...(seed.test_cases?.[0] || { steps: "1. Setup\n2. Stimulus\n3. Measure", expected_result: "Pass" }),
                     title: `${(seed.test_cases?.[0]?.title) || "Verify"} (variant ${idx})`,
@@ -1185,6 +1442,13 @@
             }
           }
 
+          // ── Traceability normalizer (Customer → System → SW/HW) ─────
+          // PL/Release projects carry CUSTOMER requirements (req_id), library
+          // projects carry SYSTEM requirements that are derived_from customer
+          // reqs and own one software + one hardware child each. Fill every
+          // gap so the chain is never broken in CB, whatever the AI returned.
+          normalizeTraceability(parsed);
+
           // Auto-add PL projects to their PL stream's project_keys
           for (const plp of (parsed.pl_projects || [])) {
             const plStream = (parsed.product_line_streams || []).find(s => s.stream_key === plp.stream_key);
@@ -1275,6 +1539,17 @@
           setReqStatus({});
           setReqErrors({});
           setReqCounts({});
+          itemIdByKey.current = {};
+          itemTrackerByKey.current = {};
+          linkQueue.current = [];
+          linkDone.current = new Set();
+          setItemIdMap({});
+          setPendingLinks({});
+          assocTypesRef.current = null;
+          assocTypeByKind.current = {};
+          deriveFieldCache.current = {};
+          deriveFieldValues.current = {};
+          reqTypeIdRef.current = null;
           setStreamStatus({});
           setStreamIds({});
           streamIdsRef.current = {};
@@ -1418,19 +1693,152 @@
         }
       };
 
+      // ── Requirement-level trackers ───────────────────────────────────
+      // Library projects need System + Software + Hardware requirement
+      // trackers; PL/Release projects need a Customer requirement tracker.
+      // Every project gets a Parameters tracker (one item per quantitative
+      // value, referenced from requirement titles as ${ID}).
+      // The default CB template only ships "System Requirement Specification",
+      // so missing ones are created with the same tracker type as the SRS.
+      const LEVEL_TRACKERS = {
+        customer: { name: "Customer Requirement Specification", key: "CRS",
+                    match: n => (n.includes("customer") || n.includes("user") || n.includes("stakeholder")) && n.includes("requirement") },
+        software: { name: "Software Requirement Specification", key: "SWRS",
+                    match: n => n.includes("requirement") && (n.includes("software") || /\bsw\b/.test(n)) && !n.includes("non-sw") && !n.includes("non-software") },
+        hardware: { name: "Hardware Requirement Specification", key: "HWRS",
+                    match: n => n.includes("requirement") && (n.includes("hardware") || /\bhw\b/.test(n) || n.includes("non-sw") || n.includes("non-software")) },
+        parameter: { name: "Parameters", key: "PARAM",
+                    match: n => n.includes("parameter") },
+      };
+      const levelsForCategory = (cat) => (cat === "library" ? ["software", "hardware", "parameter"] : ["customer", "parameter"]);
+
+      // Requirement tracker type id: from the SRS tracker (list → detail),
+      // else from /trackers/types. Cached per run.
+      const reqTypeIdRef = useRef(null);
+      const resolveReqTypeId = async (refTracker) => {
+        if (reqTypeIdRef.current) return reqTypeIdRef.current;
+        let typeId = refTracker?.type?.id || null;
+        if (!typeId && refTracker?.id) {
+          try { const d = await cbGet(`trackers/${refTracker.id}`); typeId = d?.type?.id || null; } catch(_) {}
+        }
+        if (!typeId) {
+          try {
+            const types = await cbGet("trackers/types");
+            const list = Array.isArray(types) ? types : (types?.types || types?.items || []);
+            const t = list.find(x => (x.name || "").toLowerCase() === "requirement")
+                   || list.find(x => (x.name || "").toLowerCase().includes("requirement"));
+            typeId = t?.id || null;
+          } catch(_) {}
+        }
+        reqTypeIdRef.current = typeId;
+        return typeId;
+      };
+
+      // ── Links between items ──────────────────────────────────────────
+      // kind      CB mechanism (first that exists)
+      // derived   reference field "Derived from/Upstream/…" → association "derived"
+      //           (System→Customer, SW/HW→System, release CR→platform CR)
+      // depends   association "depends"            (System→System across components)
+      // uses      association "depends"            (Software→Hardware)
+      // param     association "related"            (requirement/TC→Parameter)
+      const LINK_KINDS = {
+        derived: { assoc: ["derived"], field: true, label: "derived from" },
+        depends: { assoc: ["depends", "depends on"], label: "depends on" },
+        uses:    { assoc: ["depends", "depends on", "related"], label: "uses" },
+        param:   { assoc: ["related", "related to", "depends"], label: "uses parameter" },
+      };
+      const assocTypesRef = useRef(null);
+      const assocTypeByKind = useRef({});
+      const resolveAssocType = async (kind) => {
+        if (kind in assocTypeByKind.current) return assocTypeByKind.current[kind];
+        if (!assocTypesRef.current) {
+          try {
+            const types = await cbGet("associations/types");
+            assocTypesRef.current = Array.isArray(types) ? types : (types?.types || types?.items || types?.associationTypes || []);
+          } catch(e) {
+            console.warn("Could not read association types:", e.message);
+            assocTypesRef.current = [];
+          }
+        }
+        const list = assocTypesRef.current;
+        let found = null;
+        for (const c of LINK_KINDS[kind].assoc) {
+          found = list.find(x => (x.name || "").toLowerCase() === c) || list.find(x => (x.name || "").toLowerCase().includes(c));
+          if (found) break;
+        }
+        assocTypeByKind.current[kind] = found ? { id: found.id, name: found.name } : null;
+        console.log(`Link kind "${kind}" → ${found ? `association "${found.name}" #${found.id}` : "no association type found"}`);
+        return assocTypeByKind.current[kind];
+      };
+      // Reference field on a requirement tracker for "derived from" style links
+      // (preferred over associations when present — it shows in CB's trace view).
+      const deriveFieldCache = useRef({}); // trackerId → fieldId|null
+      const deriveFieldValues = useRef({}); // itemId → [parent ids] (PUT replaces the whole field)
+      const resolveDeriveField = async (trackerId) => {
+        if (!trackerId) return null;
+        if (trackerId in deriveFieldCache.current) return deriveFieldCache.current[trackerId];
+        let fieldId = null;
+        try {
+          const schema = await cbGet(`trackers/${trackerId}/schema`);
+          const fields = schema?.fields || (Array.isArray(schema) ? schema : []);
+          const f = fields.find(x => /derived from|upstream|satisfies|refines/i.test(x.name || ""));
+          fieldId = f ? (f.id ?? f.fieldId) : null;
+        } catch(_) {}
+        deriveFieldCache.current[trackerId] = fieldId;
+        return fieldId;
+      };
+
+      // Write one link fromId → toId. Returns 1 on success, 0 otherwise.
+      const linkItems = async (kind, fromId, fromTrackerId, toId) => {
+        if (DRY_RUN) return 1;
+        if (!fromId || !toId) return 0;
+        if (LINK_KINDS[kind].field) {
+          const fieldId = await resolveDeriveField(fromTrackerId);
+          if (fieldId != null) {
+            const all = [...new Set([...(deriveFieldValues.current[fromId] || []), toId])];
+            try {
+              await cbPut(`items/${fromId}/fields`, {
+                fieldValues: [{ fieldId, type: "ChoiceFieldValue",
+                  values: all.map(id => ({ id, type: "TrackerItemReference" })) }],
+              });
+              deriveFieldValues.current[fromId] = all;
+              return 1;
+            } catch(e) {
+              console.warn(`Derived field PUT failed for item ${fromId}, falling back to associations:`, e.message);
+            }
+          }
+        }
+        const t = await resolveAssocType(kind);
+        if (!t) return 0;
+        try {
+          await cbPost("associations", {
+            from: { id: fromId, type: "TrackerItemReference" },
+            to:   { id: toId,   type: "TrackerItemReference" },
+            type: { id: t.id, type: "AssociationTypeReference" },
+            description: LINK_KINDS[kind].label,
+          });
+          return 1;
+        } catch(e) {
+          console.warn(`${kind} association ${fromId} → ${toId} failed:`, e.message);
+          return 0;
+        }
+      };
+
       // Resolve trackers (req, TC, Verifies field) for a given project ID
       const resolveProjectTrackers = async (pid, idx) => {
         const trackers = await cbGet(`projects/${pid}/trackers`);
-        const trackerList = Array.isArray(trackers) ? trackers : (trackers?.trackers || trackers?.items || []);
+        let trackerList = Array.isArray(trackers) ? trackers : (trackers?.trackers || trackers?.items || []);
 
         let reqTrackerId = null, tcTrackerId = null;
         let reqTrackerName = "", tcTrackerName = "";
         let fallbackReqId = null, fallbackReqName = "";
+        let srsTracker = null;
+        const levelIds = {}, levelNames = {};
 
         for (const t of trackerList) {
           const name = (t.name || "").toLowerCase();
           if (name.includes("system") && name.includes("requirement")) {
-            reqTrackerId = t.id; reqTrackerName = t.name;
+            reqTrackerId = t.id; reqTrackerName = t.name; srsTracker = t;
           }
           if (name.includes("requirement") && !fallbackReqId) {
             fallbackReqId = t.id; fallbackReqName = t.name;
@@ -1438,9 +1846,35 @@
           if (name.includes("test") && name.includes("case") && !tcTrackerId) {
             tcTrackerId = t.id; tcTrackerName = t.name;
           }
+          for (const [lvl, spec] of Object.entries(LEVEL_TRACKERS)) {
+            if (!levelIds[lvl] && spec.match(name)) { levelIds[lvl] = t.id; levelNames[lvl] = t.name; }
+          }
         }
         if (!reqTrackerId && fallbackReqId) {
           reqTrackerId = fallbackReqId; reqTrackerName = fallbackReqName;
+          srsTracker = trackerList.find(t => t.id === fallbackReqId) || null;
+        }
+
+        // Create missing level trackers for this project's tier
+        const cat = struct?.projects?.[idx]?.category || "library";
+        const trackerErrors = [];
+        for (const lvl of levelsForCategory(cat)) {
+          if (levelIds[lvl]) continue;
+          const spec = LEVEL_TRACKERS[lvl];
+          try {
+            const typeId = await resolveReqTypeId(srsTracker);
+            if (!typeId) throw new Error("requirement tracker type id not found");
+            const t = await cbPost(`projects/${pid}/trackers`, {
+              name: spec.name, keyName: spec.key, description: `${spec.name} (created by CB Demo Generator)`,
+              type: { id: typeId },
+            });
+            if (!t?.id) throw new Error("no tracker id returned");
+            levelIds[lvl] = t.id; levelNames[lvl] = spec.name;
+            console.log(`Created tracker "${spec.name}" (#${t.id}) in project ${pid}`);
+          } catch(e) {
+            console.warn(`Could not create "${spec.name}" in project ${pid}:`, e.message);
+            trackerErrors.push(`${spec.name}: ${e.message}`);
+          }
         }
 
         let verifiesFieldId = null;
@@ -1459,7 +1893,12 @@
 
         setProjectIds(prev => ({ ...prev, [idx]: pid }));
         setProjectTrackers(prev => ({ ...prev, [idx]: {
-          reqTrackerId, tcTrackerId, verifiesFieldId, reqTrackerName, tcTrackerName
+          reqTrackerId, tcTrackerId, verifiesFieldId, reqTrackerName, tcTrackerName,
+          custTrackerId: levelIds.customer || null, custTrackerName: levelNames.customer || "",
+          swTrackerId: levelIds.software || null,   swTrackerName: levelNames.software || "",
+          hwTrackerId: levelIds.hardware || null,   hwTrackerName: levelNames.hardware || "",
+          paramTrackerId: levelIds.parameter || null, paramTrackerName: levelNames.parameter || "",
+          trackerErrors,
         }}));
         setProjectStatus(prev => ({ ...prev, [idx]: "done" }));
       };
@@ -1517,7 +1956,13 @@
           setProjectIds(prev => ({ ...prev, [idx]: fakePid }));
           setProjectTrackers(prev => ({ ...prev, [idx]: {
             reqTrackerId: 20000 + idx, tcTrackerId: 30000 + idx, verifiesFieldId: 9999,
-            reqTrackerName: "System Requirement Specification", tcTrackerName: "Test Cases"
+            reqTrackerName: "System Requirement Specification", tcTrackerName: "Test Cases",
+            ...(p.category === "library"
+              ? { swTrackerId: 40000 + idx, swTrackerName: LEVEL_TRACKERS.software.name,
+                  hwTrackerId: 50000 + idx, hwTrackerName: LEVEL_TRACKERS.hardware.name }
+              : { custTrackerId: 60000 + idx, custTrackerName: LEVEL_TRACKERS.customer.name }),
+            paramTrackerId: 70000 + idx, paramTrackerName: LEVEL_TRACKERS.parameter.name,
+            trackerErrors: [],
           }}));
           setProjectStatus(prev => ({ ...prev, [idx]: "done" }));
           return;
@@ -1715,23 +2160,103 @@
         }
       };
 
-      // ── Requirement & TC creation ────────────────────────────────────
+      // ── Requirement, parameter & TC creation ─────────────────────────
+      // Every created item is registered under its plan key (CR/SYS/SW/HW id,
+      // "param:<ID>", "tc:<idx>:<n>"). Links are queued by plan key and written
+      // as soon as both ends exist, so links across projects resolve no matter
+      // in which order projects are created.
+      const itemIdByKey = useRef({});      // plan key → CB item id
+      const itemTrackerByKey = useRef({}); // plan key → CB tracker id
+      const linkQueue = useRef([]);        // [{ kind, from, to, idx }]
+      const linkDone = useRef(new Set());
+      const fakeIdRef = useRef(900000);
+      const [itemIdMap, setItemIdMap] = useState({});        // render mirror of itemIdByKey
+      const [pendingLinks, setPendingLinks] = useState({});  // idx → waiting link count
+
+      const refreshPending = () => {
+        const byIdx = {};
+        for (const l of linkQueue.current) byIdx[l.idx] = (byIdx[l.idx] || 0) + 1;
+        setPendingLinks(byIdx);
+      };
+
+      const COUNT_FIELD = { derived: "derives", depends: "depends", uses: "uses", param: "paramLinks" };
+      const flushLinks = async () => {
+        const ids = itemIdByKey.current;
+        const ready = linkQueue.current.filter(l => ids[l.from] && ids[l.to]);
+        linkQueue.current = linkQueue.current.filter(l => !(ids[l.from] && ids[l.to]));
+        const inc = {};
+        for (const l of ready) {
+          const sig = `${l.kind}|${l.from}|${l.to}`;
+          if (linkDone.current.has(sig)) continue;
+          linkDone.current.add(sig);
+          const n = await linkItems(l.kind, ids[l.from], itemTrackerByKey.current[l.from], ids[l.to]);
+          if (n) {
+            const f = COUNT_FIELD[l.kind];
+            inc[l.idx] = inc[l.idx] || {};
+            inc[l.idx][f] = (inc[l.idx][f] || 0) + n;
+          }
+        }
+        if (Object.keys(inc).length) {
+          setReqCounts(prev => {
+            const next = { ...prev };
+            for (const [idx, add] of Object.entries(inc)) {
+              const c = { ...(next[idx] || {}) };
+              for (const [f, n] of Object.entries(add)) c[f] = (c[f] || 0) + n;
+              next[idx] = c;
+            }
+            return next;
+          });
+        }
+        refreshPending();
+        setItemIdMap({ ...itemIdByKey.current });
+      };
+
+      // Set the Verifies field on a TC — PUT /v3/items/{id}/fields with an
+      // UpdateTrackerItemField body. (PUT /v3/items/{id} with customFields
+      // triggers CB 400 "State transition from New to -- is not defined".)
+      const setVerifies = async (trackers, tcId, reqIds) => {
+        if (!reqIds.length) return 0;
+        if (DRY_RUN) return reqIds.length;
+        const verifiesId = trackers.verifiesFieldId;
+        if (!verifiesId) {
+          console.warn(`No Verifies field found for TC tracker ${trackers.tcTrackerId}. Skipping traceability links.`);
+          return 0;
+        }
+        try {
+          await cbPut(`items/${tcId}/fields`, {
+            fieldValues: [{
+              fieldId: verifiesId,
+              name: "Verifies",
+              type: "ChoiceFieldValue",
+              values: reqIds.map(reqId => ({ id: reqId, type: "TrackerItemReference" })),
+            }],
+          });
+          return reqIds.length;
+        } catch(e) {
+          console.warn(`Verifies link PUT failed for TC ${tcId} -> Reqs [${reqIds.join(",")}]:`, e.message);
+          return 0;
+        }
+      };
+
+      // Parameter values rendered into descriptions so reviewers see the
+      // current value without opening the Parameters tracker.
+      const paramLine = (prm) => `${prm.id} = ${prm.value}${prm.unit ? " " + prm.unit : ""}${prm.tolerance ? ` (${prm.tolerance})` : ""}`;
+      const withParams = (desc, paramIds) => {
+        const idx = struct?.parameter_index || {};
+        const lines = (paramIds || []).map(id => idx[id]).filter(Boolean).map(prm => `* ${paramLine(prm)}`);
+        return lines.length ? `${desc || ""}\n\n'''Parameters'''\n${lines.join("\n")}` : (desc || "");
+      };
+
       const createTrackerItems = async (idx) => {
         setReqStatus(prev => ({ ...prev, [idx]: "creating" }));
         setReqErrors(prev => { const n = {...prev}; delete n[idx]; return n; });
         const p = struct.projects[idx];
-        const trackers = projectTrackers[idx];
-        const pid = projectIds[idx];
-
-        if (DRY_RUN) {
-          await new Promise(r => setTimeout(r, 300));
-          const reqs = p.requirements || [];
-          // TC grouping: TC1 covers reqs 0-2, TC2 covers reqs 3+
-          const tcCount = reqs.length > 0 ? (reqs.length <= 3 ? 1 : 2) : 0;
-          const totalTCs = reqs.reduce((sum, req) => sum + (req.test_cases?.length || 0), 0);
-          setReqCounts(prev => ({ ...prev, [idx]: { reqs: reqs.length, tcs: Math.max(tcCount, totalTCs), verifies: reqs.length } }));
-          setReqStatus(prev => ({ ...prev, [idx]: "done" }));
-          return;
+        const isLib = p.category === "library";
+        const reqs = p.requirements || [];
+        let trackers = projectTrackers[idx];
+        if (DRY_RUN && !trackers) {
+          trackers = { reqTrackerId: 20000 + idx, tcTrackerId: 30000 + idx, verifiesFieldId: 9999,
+            swTrackerId: 40000 + idx, hwTrackerId: 50000 + idx, custTrackerId: 60000 + idx, paramTrackerId: 70000 + idx, trackerErrors: [] };
         }
 
         if (!trackers?.reqTrackerId || !trackers?.tcTrackerId) {
@@ -1740,65 +2265,119 @@
           return;
         }
 
-        try {
-          let reqCount = 0, tcCount = 0, verifyCount = 0;
-          const reqs = p.requirements || [];
-          const reqIds = [];
-          // Per-project artifact details for Summary v2
-          const reqDetails = [];   // [{id, title}]
-          const tcDetails = [];    // [{id, title, verifies: [reqIds]}]
+        const warnings = [...(trackers.trackerErrors || []).map(e => `Tracker not created — ${e}`)];
+        // Level → tracker. If a level tracker could not be created, fall back
+        // to the SRS tracker with a prefix so the level stays visible.
+        const levelTracker = (lvl) => {
+          const id = { customer: trackers.custTrackerId, software: trackers.swTrackerId,
+                       hardware: trackers.hwTrackerId, parameter: trackers.paramTrackerId }[lvl];
+          if (id) return { id, prefix: "" };
+          return { id: trackers.reqTrackerId, prefix: { customer: "[CR] ", software: "[SW] ", hardware: "[HW] ", parameter: "[PARAM] " }[lvl] };
+        };
+        const createItem = async (key, trackerId, name, description) => {
+          let id;
+          if (DRY_RUN) id = ++fakeIdRef.current;
+          else id = (await cbPost(`trackers/${trackerId}/items`, { name, description: description || "" })).id;
+          if (key) { itemIdByKey.current[key] = id; itemTrackerByKey.current[key] = trackerId; }
+          return id;
+        };
 
+        try {
+          if (DRY_RUN) await new Promise(r => setTimeout(r, 300));
+          const counts = { cust: 0, sys: 0, sw: 0, hw: 0, params: 0, tcs: 0, verifies: 0, derives: 0, depends: 0, uses: 0, paramLinks: 0 };
+          const reqDetails = [];   // [{id, key, title, level, links: [{kind, to}]}]
+          const tcDetails = [];    // [{id, title, level, verifies: [cb ids]}]
+          const paramDetails = []; // [{id, key, name, value, unit, tolerance}]
+          const links = [];        // queued after all items exist
+          const addLinks = (from, kind, tos) => (tos || []).forEach(to => links.push({ kind, from, to, idx }));
+          const detail = (key, cbId, title, level, linkList) =>
+            reqDetails.push({ id: cbId, key, title, level, links: linkList });
+
+          // 1. Parameters
+          const pT = levelTracker("parameter");
+          for (const prm of (p.parameters || [])) {
+            const key = `param:${prm.id}`;
+            const desc = `|| Value || Unit || Tolerance\n| ${prm.value || "-"} | ${prm.unit || "-"} | ${prm.tolerance || "-"}\n\n`
+              + `${prm.name || ""}. Referenced in requirement titles as \${${prm.id}}.`
+              + (prm.auto ? " (Extracted automatically from a literal value.)" : "")
+              + (prm.stub ? " (Value not yet defined.)" : "");
+            const id = await createItem(key, pT.id, `${pT.prefix}${prm.id} — ${prm.name || prm.id}`, desc);
+            paramDetails.push({ id, key: prm.id, name: prm.name, value: prm.value, unit: prm.unit, tolerance: prm.tolerance });
+            counts.params++;
+          }
+          const paramKeys = (it) => (it.params || []).map(x => `param:${x}`);
+
+          // 2. Top-level requirements: Customer (PL/REL) or System (library)
+          const top = isLib ? { id: trackers.reqTrackerId, prefix: "" } : levelTracker("customer");
           for (const req of reqs) {
-            const r = await cbPost(`trackers/${trackers.reqTrackerId}/items`, {
-              name: req.title,
-              description: req.description || "",
-            });
-            reqIds.push(r.id);
-            reqDetails.push({ id: r.id, title: req.title });
-            reqCount++;
+            const id = await createItem(req.id, top.id, top.prefix + req.title, withParams(req.description, req.params));
+            const l = isLib
+              ? [...(req.derived_from || []).map(to => ({ kind: "derived", to })), ...(req.depends_on || []).map(to => ({ kind: "depends", to }))]
+              : (req.refines || []).map(to => ({ kind: "derived", to }));
+            l.push(...paramKeys(req).map(to => ({ kind: "param", to })));
+            l.forEach(x => addLinks(req.id, x.kind, [x.to]));
+            detail(req.id, id, req.title, isLib ? "System" : "Customer", l);
+            counts[isLib ? "sys" : "cust"]++;
           }
 
-          const tcGroups = [reqIds.slice(0, 3), reqIds.slice(3)];
-          for (const group of tcGroups) {
-            if (group.length === 0) continue;
-            const srcReqIdx = reqIds.indexOf(group[0]);
-            const tcData = reqs[srcReqIdx]?.test_cases?.[0];
-            if (!tcData) continue;
-
-            const tc = await cbPost(`trackers/${trackers.tcTrackerId}/items`, {
-              name: tcData.title,
-              description: `${tcData.description || ""}\nSteps: ${tcData.steps || ""}\nExpected: ${tcData.expected_result || ""}`,
-            });
-            tcDetails.push({ id: tc.id, title: tcData.title, verifies: [...group] });
-            tcCount++;
-
-            // Set Verifies field — PUT /v3/items/{id}/fields with UpdateTrackerItemField body.
-            // The earlier endpoint /v3/items/{id} with customFields triggered a CB 400
-            // ("State transition from New to -- is not defined") because that endpoint
-            // expects a full TrackerItem update; the field-level endpoint is the correct one.
-            const verifiesId = trackers.verifiesFieldId;
-            if (verifiesId && group.length > 0) {
-              try {
-                await cbPut(`items/${tc.id}/fields`, {
-                  fieldValues: [{
-                    fieldId: verifiesId,
-                    name: "Verifies",
-                    type: "ChoiceFieldValue",
-                    values: group.map(reqId => ({ id: reqId, type: "TrackerItemReference" })),
-                  }],
-                });
-                verifyCount += group.length;
-              } catch(e) {
-                console.warn(`Verifies link PUT failed for TC ${tc.id} -> Reqs [${group.join(",")}]:`, e.message);
+          // 3. Library: Software and Hardware requirements
+          if (isLib) {
+            for (const [list, lvl, label, cnt] of [[p.software_requirements, "software", "Software", "sw"], [p.hardware_requirements, "hardware", "Hardware", "hw"]]) {
+              const t = levelTracker(lvl);
+              for (const x of (list || [])) {
+                const id = await createItem(x.id, t.id, t.prefix + x.title, withParams(x.description, x.params));
+                const l = [
+                  ...(x.derived_from || []).map(to => ({ kind: "derived", to })),
+                  ...(x.uses_hardware || []).map(to => ({ kind: "uses", to })),
+                  ...paramKeys(x).map(to => ({ kind: "param", to })),
+                ];
+                l.forEach(y => addLinks(x.id, y.kind, [y.to]));
+                detail(x.id, id, x.title, label, l);
+                counts[cnt]++;
               }
-            } else {
-              console.warn(`No Verifies field found for TC tracker ${trackers.tcTrackerId}. Skipping traceability links.`);
             }
           }
 
-          setReqCounts(prev => ({ ...prev, [idx]: { reqs: reqCount, tcs: tcCount, verifies: verifyCount } }));
-          setProjectArtifacts(prev => ({ ...prev, [idx]: { reqs: reqDetails, tcs: tcDetails } }));
+          // 4. Test cases. System/acceptance: TC1 → reqs 1-3, TC2 → reqs 4-5.
+          //    Library: SW TC verifies all SW reqs, HW TC verifies all HW reqs.
+          const cbIds = (keys) => keys.map(k => itemIdByKey.current[k]).filter(Boolean);
+          const tcPlan = [[0, reqs.slice(0, 3)], [3, reqs.slice(3)]]
+            .filter(([s, g]) => g.length && reqs[s]?.test_cases?.[0])
+            .map(([s, g]) => ({ data: reqs[s].test_cases[0], level: isLib ? "System" : "Customer", verifies: cbIds(g.map(r => r.id)) }));
+          if (isLib) {
+            if (p.sw_test_case?.title) tcPlan.push({ data: p.sw_test_case, level: "Software", verifies: cbIds((p.software_requirements || []).map(x => x.id)) });
+            if (p.hw_test_case?.title) tcPlan.push({ data: p.hw_test_case, level: "Hardware", verifies: cbIds((p.hardware_requirements || []).map(x => x.id)) });
+          }
+          for (const [n, tc] of tcPlan.entries()) {
+            if (!tc.verifies.length) continue;
+            const key = `tc:${idx}:${n}`;
+            const d = tc.data;
+            const tcId = await createItem(key, trackers.tcTrackerId, d.title,
+              withParams(`${d.description || ""}\nSteps: ${d.steps || ""}\nExpected: ${d.expected_result || ""}`, d.params));
+            tcDetails.push({ id: tcId, title: d.title, level: tc.level, verifies: tc.verifies });
+            counts.tcs++;
+            counts.verifies += await setVerifies(trackers, tcId, tc.verifies);
+            addLinks(key, "param", paramKeys(d));
+          }
+
+          setReqCounts(prev => ({ ...prev, [idx]: {
+            reqs: counts.cust + counts.sys + counts.sw + counts.hw, ...counts, warnings,
+          } }));
+          // Display order: each system req followed by the SW/HW reqs derived from it first
+          const ordered = isLib
+            ? [
+                ...reqDetails.filter(r => r.level === "System").flatMap(s => [s,
+                  ...reqDetails.filter(c => c.level !== "System" && c.links.find(l => l.kind === "derived")?.to === s.key)]),
+                ...reqDetails.filter(c => c.level !== "System" && !reqDetails.some(s => s.level === "System" && c.links.find(l => l.kind === "derived")?.to === s.key)),
+              ]
+            : reqDetails;
+          setProjectArtifacts(prev => ({ ...prev, [idx]: { reqs: ordered, tcs: tcDetails, params: paramDetails } }));
           setReqStatus(prev => ({ ...prev, [idx]: "done" }));
+
+          // 5. Links: queue and write everything whose both ends exist now;
+          //    the rest is written when the other project is created.
+          linkQueue.current.push(...links);
+          await flushLinks();
         } catch(e) {
           setReqStatus(prev => ({ ...prev, [idx]: "error" }));
           setReqErrors(prev => ({ ...prev, [idx]: e.message }));
@@ -1812,7 +2391,13 @@
           const pending = struct.projects
             .map((_, i) => i)
             .filter(i => reqStatus[i] !== "done");
-          await Promise.allSettled(pending.map(i => createTrackerItems(i)));
+          // Customer projects first so most links resolve immediately; the
+          // queue catches anything that still points at a later project.
+          const custPhase = pending.filter(i => struct.projects[i].category !== "library");
+          const libPhase  = pending.filter(i => struct.projects[i].category === "library");
+          await Promise.allSettled(custPhase.map(i => createTrackerItems(i)));
+          await Promise.allSettled(libPhase.map(i => createTrackerItems(i)));
+          await flushLinks();
         } finally {
           setCreatingAllReqs(false);
         }
@@ -2451,6 +3036,15 @@
                               {projectTrackers[idx]?.tcTrackerId && ` | TC: ${projectTrackers[idx].tcTrackerName || projectTrackers[idx].tcTrackerId}`}
                               {projectTrackers[idx]?.verifiesFieldId && ` | Verifies field: ${projectTrackers[idx].verifiesFieldId}`}
                               {projectTrackers[idx]?.tcTrackerId && !projectTrackers[idx]?.verifiesFieldId && ` | Verifies field: not found`}
+                              {projectTrackers[idx]?.custTrackerId && ` | Customer: ${projectTrackers[idx].custTrackerName}`}
+                              {projectTrackers[idx]?.swTrackerId && ` | SW: ${projectTrackers[idx].swTrackerName}`}
+                              {projectTrackers[idx]?.hwTrackerId && ` | HW: ${projectTrackers[idx].hwTrackerName}`}
+                              {projectTrackers[idx]?.paramTrackerId && ` | Params: ${projectTrackers[idx].paramTrackerName}`}
+                            </div>
+                          )}
+                          {projectStatus[idx] === "done" && projectTrackers[idx]?.trackerErrors?.length > 0 && (
+                            <div style={{ fontSize:12, color:"#92400E", background:"#FEF3C7", padding:"6px 10px", borderRadius:6 }}>
+                              Could not create: {projectTrackers[idx].trackerErrors.join("; ")}. Those requirements will go into the System Requirement tracker with a [CR]/[SW]/[HW]/[PARAM] prefix.
                             </div>
                           )}
                           {projectErrors[idx] && (
@@ -2500,7 +3094,7 @@
                 <div>
                   <div style={{ fontSize:15, fontWeight:500 }}>Requirements & Test Cases</div>
                   <div style={{ fontSize:12, color:"var(--text-secondary)" }}>
-                    5 requirements + 2 test cases per project. TC1 verifies reqs 1-3, TC2 verifies reqs 4-5.
+                    Product line & release projects: customer requirements + acceptance tests; release requirements refine platform ones. Component projects: system requirements derived from customer requirements and depending on other components, shared software / hardware requirements (software uses hardware), plus system, software and hardware test cases. Every value lives in the project's Parameters tracker. Links across projects are written as soon as both ends exist.
                   </div>
                 </div>
                 <button
@@ -2524,7 +3118,9 @@
                       <div>
                         <div style={{ fontSize:14, fontWeight:500 }}>{p.project_name}</div>
                         <div style={{ fontSize:11, color:"var(--text-tertiary)" }}>
-                          {reqs.length} requirements &middot; {trackers?.reqTrackerName || `Req #${trackers?.reqTrackerId}` || "?"} &middot; {trackers?.tcTrackerName || `TC #${trackers?.tcTrackerId}` || "?"} {trackers?.verifiesFieldId ? `(Verifies: field ${trackers.verifiesFieldId})` : "(Verifies: not found)"}
+                          {p.category === "library"
+                            ? `${reqs.length} system · ${(p.software_requirements || []).length} SW · ${(p.hardware_requirements || []).length} HW requirements · ${(p.parameters || []).length} parameters`
+                            : `${reqs.length} customer requirements · ${(p.parameters || []).length} parameters`} &middot; {trackers?.tcTrackerName || (trackers?.tcTrackerId ? `TC #${trackers.tcTrackerId}` : "Test Cases")} {trackers ? (trackers.verifiesFieldId ? `(Verifies: field ${trackers.verifiesFieldId})` : "(Verifies: not found)") : ""}
                         </div>
                       </div>
                       <div style={{ display:"flex", alignItems:"center", gap:8 }}>
@@ -2535,25 +3131,71 @@
                       </div>
                     </div>
 
-                    <div style={{ maxHeight:200, overflowY:"auto", fontSize:12 }}>
-                      {reqs.map((req, ri) => (
-                        <div key={ri} style={{ padding:"5px 8px", marginBottom:2, borderRadius:4,
-                          background:"var(--bg-primary)", border:"1px solid var(--border-tertiary)" }}>
-                          <div style={{ fontWeight:500 }}>
-                            <span style={{ color:"#854F0B" }}>REQ-{ri+1}</span> {req.title}
-                          </div>
-                          {(req.test_cases || []).map((tc, ti) => (
-                            <div key={ti} style={{ marginLeft:14, color:"var(--text-tertiary)", fontSize:11 }}>
-                              TC: {tc.title}
+                    {(p.parameters || []).length > 0 && (
+                      <div style={{ display:"flex", flexWrap:"wrap", gap:4, marginBottom:6 }}>
+                        {p.parameters.map(prm => (
+                          <span key={prm.id} title={prm.name} style={{ fontSize:10, fontFamily:"monospace", padding:"2px 6px", borderRadius:4,
+                            background: prm.stub ? "#FEF3C7" : "var(--bg-primary)", border:"1px solid var(--border-tertiary)", color:"var(--text-secondary)" }}>
+                            {prm.id} = {prm.value}{prm.unit ? ` ${prm.unit}` : ""}{prm.tolerance ? ` (${prm.tolerance})` : ""}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div style={{ maxHeight:260, overflowY:"auto", fontSize:12 }}>
+                      {reqs.map((req, ri) => {
+                        const children = p.category === "library"
+                          ? [...(p.software_requirements || []).map(x => ["SW", x]), ...(p.hardware_requirements || []).map(x => ["HW", x])]
+                              .filter(([, x]) => x.derived_from?.[0] === req.id)
+                          : [];
+                        const linkLine = (label, ids) => ids?.length > 0 && (
+                          <div style={{ marginLeft:14, color:"var(--text-tertiary)", fontSize:11 }}>{label}: {ids.join(", ")}</div>
+                        );
+                        return (
+                          <div key={ri} style={{ padding:"5px 8px", marginBottom:2, borderRadius:4,
+                            background:"var(--bg-primary)", border:"1px solid var(--border-tertiary)" }}>
+                            <div style={{ fontWeight:500 }}>
+                              <span style={{ color:"#854F0B" }}>{req.id || `REQ-${ri+1}`}</span> <ParamText text={req.title} index={struct.parameter_index} />
                             </div>
-                          ))}
+                            {linkLine("Derived from", req.derived_from)}
+                            {linkLine("Depends on", req.depends_on)}
+                            {linkLine("Refines", req.refines)}
+                            {children.map(([tag, x]) => (
+                              <div key={x.id} style={{ marginLeft:14, color:"var(--text-secondary)", fontSize:11 }}>
+                                <span style={{ color: tag === "SW" ? "#1D4ED8" : "#7C3AED", fontWeight:500 }}>{x.id}</span>{" "}
+                                <ParamText text={x.title} index={struct.parameter_index} />
+                                {x.derived_from?.length > 1 && <span style={{ color:"var(--text-tertiary)" }}> · also realizes {x.derived_from.slice(1).join(", ")}</span>}
+                                {x.uses_hardware?.length > 0 && <span style={{ color:"var(--text-tertiary)" }}> · uses {x.uses_hardware.join(", ")}</span>}
+                              </div>
+                            ))}
+                            {(req.test_cases || []).map((tc, ti) => (
+                              <div key={ti} style={{ marginLeft:14, color:"var(--text-tertiary)", fontSize:11 }}>
+                                TC: {tc.title}
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      })}
+                      {[["SW TC", p.sw_test_case], ["HW TC", p.hw_test_case]].filter(([, tc]) => tc?.title).map(([lbl, tc]) => (
+                        <div key={lbl} style={{ padding:"5px 8px", marginBottom:2, borderRadius:4, color:"var(--text-tertiary)", fontSize:11,
+                          background:"var(--bg-primary)", border:"1px solid var(--border-tertiary)" }}>
+                          {lbl}: {tc.title}
                         </div>
                       ))}
                     </div>
 
                     {reqStatus[idx] === "done" && reqCounts[idx] && (
                       <div style={{ fontSize:12, color:"#065F46", background:"#D1FAE5", padding:"6px 10px", borderRadius:6, marginTop:6 }}>
-                        Created {reqCounts[idx].reqs} requirements, {reqCounts[idx].tcs} test cases, {reqCounts[idx].verifies} verifies links
+                        Created {p.category === "library"
+                          ? `${reqCounts[idx].sys ?? 0} system, ${reqCounts[idx].sw ?? 0} software, ${reqCounts[idx].hw ?? 0} hardware requirements`
+                          : `${reqCounts[idx].cust ?? reqCounts[idx].reqs} customer requirements`}, {reqCounts[idx].params ?? 0} parameters, {reqCounts[idx].tcs} test cases.
+                        {" "}Links: {reqCounts[idx].verifies} verifies · {reqCounts[idx].derives ?? 0} derived · {reqCounts[idx].depends ?? 0} depends · {reqCounts[idx].uses ?? 0} SW→HW · {reqCounts[idx].paramLinks ?? 0} parameter
+                        {pendingLinks[idx] > 0 && ` · ${pendingLinks[idx]} waiting for other projects`}
+                      </div>
+                    )}
+                    {reqStatus[idx] === "done" && reqCounts[idx]?.warnings?.length > 0 && (
+                      <div style={{ fontSize:12, color:"#92400E", background:"#FEF3C7", padding:"6px 10px", borderRadius:6, marginTop:6 }}>
+                        {[...new Set(reqCounts[idx].warnings)].join(" · ")}
                       </div>
                     )}
                     {reqErrors[idx] && (
@@ -3154,7 +3796,18 @@
                 const projUrl = cbProjectUrl(p.project_key);
                 const reqsHtml = (arts?.reqs || []).map(r => {
                   const u = cbIssueUrl(r.id);
-                  return `<div class="art-row"><span>${esc(r.title)}</span><span class="art-id">${u ? `<a href="${esc(u)}">id ${esc(r.id)}</a>` : `id ${esc(r.id)}`}</span></div>`;
+                  const lvl = r.level ? `<span class="art-meta">${esc(r.key || r.level)}</span>` : "";
+                  const linkText = (r.links || []).filter(l => l.kind !== "param").map(l => {
+                    const lu = cbIssueUrl(itemIdMap[l.to]);
+                    const label = { derived: "derived from", depends: "depends on", uses: "uses" }[l.kind] || l.kind;
+                    return `${label} ${lu ? `<a href="${esc(lu)}">${esc(l.to)}</a>` : esc(l.to)}`;
+                  }).join(" · ");
+                  const der = linkText ? `<span class="art-meta">${linkText}</span>` : "";
+                  return `<div class="art-row">${lvl}<span>${esc(r.title)}</span>${der}<span class="art-id">${u ? `<a href="${esc(u)}">id ${esc(r.id)}</a>` : `id ${esc(r.id)}`}</span></div>`;
+                }).join("");
+                const paramsHtml = (arts?.params || []).map(prm => {
+                  const u = cbIssueUrl(prm.id);
+                  return `<div class="art-row"><span class="art-meta">${esc(prm.key)}</span><span>${esc(prm.name || "")}</span><span class="art-meta">${esc(prm.value)} ${esc(prm.unit || "")}${prm.tolerance ? ` (${esc(prm.tolerance)})` : ""}</span><span class="art-id">${u ? `<a href="${esc(u)}">id ${esc(prm.id)}</a>` : `id ${esc(prm.id)}`}</span></div>`;
                 }).join("");
                 const tcsHtml = (arts?.tcs || []).map(t => {
                   const u = cbIssueUrl(t.id);
@@ -3176,6 +3829,7 @@
                     <div class="proj-body">
                       ${(arts.reqs?.length) ? `<div class="art-block"><div class="art-label">${arts.reqs.length} REQUIREMENTS</div>${reqsHtml}</div>` : ""}
                       ${(arts.tcs?.length) ? `<div class="art-block"><div class="art-label">${arts.tcs.length} TEST CASES</div>${tcsHtml}</div>` : ""}
+                      ${(arts.params?.length) ? `<div class="art-block"><div class="art-label">${arts.params.length} PARAMETERS</div>${paramsHtml}</div>` : ""}
                     </div>` : ""}
                   </div>`;
               }).join("");
@@ -3564,7 +4218,11 @@ ${streamSections}
 
                       {!open && counts && (
                         <div style={{ fontSize:11, color:"var(--text-secondary)", marginTop:4, paddingLeft:28 }}>
-                          {counts.reqs} requirements  ·  {counts.tcs} test cases  ·  {counts.verifies} verifies links
+                          {counts.sys != null && cat === "library"
+                            ? `${counts.sys} system · ${counts.sw} SW · ${counts.hw} HW requirements`
+                            : counts.cust != null && cat !== "library" ? `${counts.cust} customer requirements` : `${counts.reqs} requirements`}
+                          {"  ·  "}{counts.params ?? 0} parameters  ·  {counts.tcs} test cases
+                          {`  ·  links: ${counts.verifies} verifies, ${counts.derives ?? 0} derived, ${counts.depends ?? 0} depends, ${counts.uses ?? 0} SW→HW, ${counts.paramLinks ?? 0} parameter`}
                         </div>
                       )}
 
@@ -3576,9 +4234,44 @@ ${streamSections}
                                 {arts.reqs.length} REQUIREMENTS
                               </div>
                               {arts.reqs.map((r, ri) => (
-                                <div key={ri} style={{ display:"flex", alignItems:"center", gap:8, padding:"3px 0", fontSize:12 }}>
-                                  <span style={{ flex:1 }}>{r.title}</span>
+                                <div key={ri} style={{ display:"flex", alignItems:"center", gap:8, padding:"3px 0", fontSize:12,
+                                  marginLeft: (r.level === "Software" || r.level === "Hardware") ? 16 : 0 }}>
+                                  {r.level && (
+                                    <span style={{ fontSize:10, fontWeight:600, minWidth:30, color:
+                                      r.level === "Customer" ? "#B45309" : r.level === "Software" ? "#1D4ED8" : r.level === "Hardware" ? "#7C3AED" : "#047857" }}>
+                                      {{ Customer:"CR", System:"SYS", Software:"SW", Hardware:"HW" }[r.level] || r.level}
+                                    </span>
+                                  )}
+                                  <span style={{ flex:1 }}><ParamText text={r.title} index={struct.parameter_index} /></span>
+                                  {(r.links || []).filter(l => l.kind !== "param").length > 0 && (
+                                    <span style={{ color:"var(--text-tertiary)", fontSize:11 }}>
+                                      {(r.links || []).filter(l => l.kind !== "param").map((l, di) => (
+                                        <React.Fragment key={di}>
+                                          {di > 0 && " · "}
+                                          {{ derived: "derived from", depends: "depends on", uses: "uses" }[l.kind] || l.kind}{" "}
+                                          <a href={cbIssueUrl(itemIdMap[l.to])} target="_blank" rel="noopener noreferrer"
+                                            onClick={(e) => e.stopPropagation()}
+                                            style={{ color:"var(--text-tertiary)", textDecoration:"none" }}>{l.to}</a>
+                                        </React.Fragment>
+                                      ))}
+                                    </span>
+                                  )}
                                   <IdLink href={cbIssueUrl(r.id)} label={`id ${r.id}`} />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {arts.params?.length > 0 && (
+                            <div style={{ borderLeft:"2px solid var(--border-secondary)", paddingLeft:12, marginBottom:8 }}>
+                              <div style={{ fontSize:10, fontWeight:600, color:"var(--text-tertiary)", letterSpacing:0.5, marginBottom:2 }}>
+                                {arts.params.length} PARAMETERS
+                              </div>
+                              {arts.params.map((prm, pi) => (
+                                <div key={pi} style={{ display:"flex", alignItems:"center", gap:8, padding:"3px 0", fontSize:12 }}>
+                                  <span style={{ fontFamily:"monospace", fontSize:11 }}>{prm.key}</span>
+                                  <span style={{ flex:1, color:"var(--text-secondary)" }}>{prm.name}</span>
+                                  <span style={{ fontFamily:"monospace", fontSize:11 }}>{prm.value}{prm.unit ? ` ${prm.unit}` : ""}{prm.tolerance ? ` (${prm.tolerance})` : ""}</span>
+                                  <IdLink href={cbIssueUrl(prm.id)} label={`id ${prm.id}`} />
                                 </div>
                               ))}
                             </div>

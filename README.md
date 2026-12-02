@@ -185,10 +185,26 @@ Generated plan is shown grouped by category (Library, Product Line, Release). Us
 
 ### Step 2 — Requirements & Test Cases
 
-For each project the wizard creates:
-- 5 System Requirements in the System Requirement Specification tracker
-- 2 Test Cases in the Test Cases tracker
-- **Verifies links** — TC1 verifies reqs 1–3, TC2 verifies reqs 4–5
+Requirements form a traceable **network** across projects (not just a tree):
+
+```
+ Platform Customer Req (PL project)
+      ↑ derived (refines)
+ Release Customer Req (Release project)            Parameters tracker (every project)
+      ↑ derived                                     GANTRY_ROT_TIME = 0.25 s (±0.01 s)
+ System Req ── depends ──▶ System Req (other component)      ▲ related
+      ↑ derived (1..n)          ↑ derived (1..n)             │
+ Software Req ── uses ──▶ Hardware Req ──────────────────────┘ (any item using ${ID})
+      verified by SW TC        verified by HW TC
+```
+
+- **PL & Release projects**: 5 Customer Requirements (ids like `NBINT-CR3`) in a *Customer Requirement Specification* tracker, plus 2 acceptance Test Cases (Verifies). Each release customer requirement **refines** a customer requirement of its platform.
+- **Library projects**: 5 System Requirements (SRS tracker), each derived from 1–2 customer requirements and **depending on** system requirements of other components; 4 Software + 4 Hardware Requirements in their own trackers, each derived from **1–2** system requirements (shared children), Software requirements **use** Hardware requirements. Test cases: 2 system TCs (reqs 1–3, 4–5), 1 SW TC verifying all SW reqs, 1 HW TC verifying all HW reqs.
+- **Parameters, no numbers in titles**: every quantitative value is an item in the project's *Parameters* tracker (`<ID> — <name>`, value/unit/tolerance table in the description). Titles and expected results reference it as `${ID}`; the item description lists the resolved values; each requirement/TC gets a *related* association to every parameter it uses. Parameters are reused across levels and projects, so changing a value has one place to change — and the Transform streams are where product-specific values get substituted.
+- **Missing trackers are created** in Step 1 (`POST /v3/projects/{id}/trackers`, same tracker type as the SRS). If creation fails, those items fall back to the SRS tracker with a `[CR]`/`[SW]`/`[HW]`/`[PARAM]` prefix and a warning is shown.
+- **Link mechanisms**: *derived* uses a requirement reference field named like *Derived from / Upstream / Satisfies* if the tracker has one, else a `POST /v3/associations` of type *derived*. *depends* and SW→HW *uses* use association type *depends*; parameter links use *related*. Type ids are discovered via `GET /v3/associations/types`.
+- **Link queue**: every link is queued by plan id and written as soon as both ends exist, so links across projects resolve whatever order projects are created in. Step 2 shows links still waiting for another project.
+- The plan normalizer fills any gap the AI leaves (ids, unknown or missing links, shared SW/HW children, SW→HW and cross-component links, release refinements, SW/HW test cases) and **moves literal values with units out of titles into auto parameters**; undefined `${ID}` references become *TBD* stub parameters.
 
 The Verifies field is **dynamically discovered** from the Test Cases tracker schema (not hardcoded), so the wizard works across CB instances with different field IDs. The link is established via `PUT /v3/items/{id}/fields` with `UpdateTrackerItemField` body and `ChoiceFieldValue` referencing the requirement IDs.
 

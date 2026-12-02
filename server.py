@@ -182,6 +182,10 @@ CB_V3_ALLOWED = [
     re.compile(r"^projects/\d+/trackers$"),
     re.compile(r"^trackers/\d+/items$"),
     re.compile(r"^trackers/\d+/schema$"),
+    re.compile(r"^trackers/\d+$"),
+    re.compile(r"^trackers/types$"),
+    re.compile(r"^associations$"),
+    re.compile(r"^associations/types$"),
     re.compile(r"^items/\d+$"),
     re.compile(r"^items/\d+/fields$"),
     re.compile(r"^streams/initial$"),
@@ -258,6 +262,72 @@ PLAN_EXPECTED = {
 }
 
 
+_PARAM_REF = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
+# Number + unit left literally in a title (standard designations like
+# "IEC 60601-2-44" don't match because no unit follows).
+_HARD_VALUE = re.compile(
+    r"(?:^|[\s(=<>~/:,\-])\d+(?:[.,]\d+)?\s?"
+    r"(?:ms|us|ns|min|h|s|mm|cm|m|um|nm|kg|g|Nm|N|kW|mW|W|kV|mV|V|mA|A|kHz|MHz|GHz|Hz|mT|T|dB|°C|°|deg|K|%|"
+    r"bpm|mmHg|mGy|cGy|Gy|rpm|fps|MB|GB|ppm|keV|MeV|kVp|mAs|ml|L)(?![A-Za-z0-9])"
+)
+
+
+def _ids(items):
+    return {str(x.get("id") or x.get("req_id")) for x in items if x.get("id") or x.get("req_id")}
+
+
+def _check_traceability(plan):
+    """Warnings for the requirement network and parameters. The UI normalizer
+    repairs all of these, so they are never errors."""
+    w = []
+    tiers = [(t, p) for t in ("projects", "pl_projects", "release_projects") for p in plan.get(t) or []]
+    cust_ids = set().union(*[_ids(p.get("requirements") or []) for t, p in tiers if t != "projects"] or [set()])
+    pl_cust = set().union(*[_ids(p.get("requirements") or []) for p in plan.get("pl_projects") or []] or [set()])
+    sys_by_proj = {p.get("project_key"): _ids(p.get("requirements") or []) for p in plan.get("projects") or []}
+    params = {str(x.get("id")).upper() for _, p in tiers for x in p.get("parameters") or [] if x.get("id")}
+    hard, undefined = 0, set()
+
+    def bad_refs(name, field, refs, allowed):
+        bad = sorted({str(x) for x in refs if str(x) not in allowed})
+        if bad and allowed:
+            w.append(f"'{name}': {field} references unknown ids: {', '.join(bad)}")
+
+    for tier, p in tiers:
+        name = p.get("project_name", p.get("project_key", "?"))
+        reqs = p.get("requirements") or []
+        items = list(reqs)
+        if not p.get("parameters"):
+            w.append(f"'{name}': no parameters defined")
+        if tier == "release_projects":
+            bad_refs(name, "refines", [x for r in reqs for x in r.get("refines") or []], pl_cust)
+        if tier == "projects":
+            own = sys_by_proj.get(p.get("project_key"), set())
+            foreign = set().union(*[v for k, v in sys_by_proj.items() if k != p.get("project_key")] or [set()])
+            # Legacy shape: nested "software"/"hardware" child per system req
+            sw = p.get("software_requirements") or [r["software"] for r in reqs if isinstance(r.get("software"), dict)]
+            hw = p.get("hardware_requirements") or [r["hardware"] for r in reqs if isinstance(r.get("hardware"), dict)]
+            items += sw + hw
+            if not sw or not hw:
+                w.append(f"'{name}': {len(sw)} software / {len(hw)} hardware requirements (missing ones will be synthesized)")
+            bad_refs(name, "derived_from", [x for r in reqs for x in r.get("derived_from") or []], cust_ids)
+            bad_refs(name, "depends_on", [x for r in reqs for x in r.get("depends_on") or []], foreign)
+            bad_refs(name, "SW/HW derived_from", [x for r in sw + hw for x in r.get("derived_from") or []], own)
+            bad_refs(name, "uses_hardware", [x for r in sw for x in r.get("uses_hardware") or []], _ids(hw))
+            if reqs and not any(r.get("derived_from") for r in reqs):
+                w.append(f"'{name}': no derived_from links to customer requirements (will be linked automatically)")
+            if reqs and not any(r.get("depends_on") for r in reqs):
+                w.append(f"'{name}': no depends_on link to another component (one will be added)")
+        tcs = [tc for r in reqs for tc in r.get("test_cases") or []] + [x for x in (p.get("sw_test_case"), p.get("hw_test_case")) if x]
+        for text in [str(i.get("title", "")) for i in items] + [str(tc.get("expected_result", "")) for tc in tcs]:
+            hard += len(_HARD_VALUE.findall(text))
+            undefined |= {m.upper() for m in _PARAM_REF.findall(text)} - params
+    if hard:
+        w.append(f"{hard} literal value(s) with units in titles/expected results (will be moved into parameters)")
+    if undefined:
+        w.append(f"Undefined parameter references: {', '.join(sorted(undefined))} (stub parameters will be created)")
+    return w
+
+
 def _check_plan(raw):
     """Light structural check. Returns (errors, warnings). Errors = unusable."""
     try:
@@ -285,6 +355,7 @@ def _check_plan(raw):
             reqs = p.get("requirements") or []
             if len(reqs) != 5:
                 warnings.append(f"'{p.get('project_name', k)}' has {len(reqs)} requirements (expected 5)")
+    warnings.extend(_check_traceability(plan))
     dups = sorted({k for k in keys if keys.count(k) > 1})
     if dups:
         warnings.append(f"Duplicate project_key values: {', '.join(dups)}")

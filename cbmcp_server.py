@@ -50,7 +50,12 @@ def get_plan_prompt(domain: str, industry: str) -> str:
 
     Follow the returned instructions yourself: produce ONE raw JSON object that
     matches the structure and STRICT QUANTITIES exactly (6 library projects,
-    2 PL projects, 3 release projects, 5 requirements each with 1 test case,
+    2 PL projects, 3 release projects; every project has 3-5 parameters and
+    all quantitative values are ${PARAM_ID} references, never literal; PL/release
+    projects carry 5 customer requirements (release ones refine a PL one);
+    library projects carry 5 system requirements (derived_from customer reqs,
+    depends_on other components), 4 software + 4 hardware requirements
+    (derived_from 1-2 system reqs, SW uses_hardware), sw/hw test cases;
     3 library / 2 product-line / 3 transform / 3 release streams). Then call
     `submit_plan` with that JSON and the same domain and industry.
     """
